@@ -457,7 +457,7 @@ fn build(rng: &mut Rng, seed: u64, floor: usize, recovery: bool) -> Option<MapDa
         if !arches.iter().any(|&(p,_)| p==(a,b)) { door_list.push((s.0,s.1,s.2,locked[i])); }
     }
     for &(p,s) in &extra { if !arches.iter().any(|&(a,_)| a==p) { door_list.push((s.0,s.1,s.2,0)); } }
-    for &((a,_),(x,y,vertical)) in &arches {
+    for &((a,b),(x,y,vertical)) in &arches {
         g.p0[ix(x,y)]=g.rooms[a].tile;
         g.floorcell[ix(x,y)]=true;
         let sides=if vertical { [(x-1,y),(x+1,y)] } else { [(x,y-1),(x,y+1)] };
@@ -467,8 +467,9 @@ fn build(rng: &mut Rng, seed: u64, floor: usize, recovery: bool) -> Option<MapDa
             let (nx,ny)=if vertical {(x,y+offset)} else {(x+offset,y)};
             let (l,r)=if vertical {(g.o(nx-1,ny),g.o(nx+1,ny))} else {(g.o(nx,ny-1),g.o(nx,ny+1))};
             if inside(nx,ny) && g.o(nx,ny)<0 && l>=0 && r>=0 &&
-                g.rooms[l as usize].tile==g.rooms[a].tile && g.rooms[r as usize].tile==g.rooms[a].tile &&
-                !g.rooms[l as usize].secret && !g.rooms[r as usize].secret && !g.special[ix(nx,ny)] {
+                ((l as usize==a && r as usize==b) || (l as usize==b && r as usize==a)) &&
+                !g.rooms[l as usize].secret && !g.rooms[r as usize].secret && !g.special[ix(nx,ny)] &&
+                !(-1..=1).any(|dy| (-1..=1).any(|dx| inside(nx+dx,ny+dy) && (nx+dx,ny+dy)!=(x,y) && g.special[ix(nx+dx,ny+dy)])) {
                 g.p0[ix(nx,ny)]=g.rooms[a].tile; g.floorcell[ix(nx,ny)]=true;
                 let ss=if vertical {[(nx-1,ny),(nx+1,ny)]} else {[(nx,ny-1),(nx,ny+1)]};
                 for (sx,sy) in ss { g.resv[ix(sx,sy)]=true; }

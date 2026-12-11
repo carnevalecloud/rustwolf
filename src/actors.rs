@@ -853,6 +853,11 @@ impl Level {
     }
 
     pub fn player_weapon_tick(&mut self, attack_down: bool, weapon_keys: [bool; 4]) {
+        self.player_weapon_tick_with_aim(attack_down, weapon_keys, false);
+    }
+
+    /// Uses the live view instead of the preceding rendered frame for touch assist/autofire.
+    pub fn player_weapon_tick_with_aim(&mut self, attack_down: bool, weapon_keys: [bool; 4], live_aim: bool) {
         self.update_face();
         if !attack_down { self.fire_held = false; }
         if !self.attacking {
@@ -882,9 +887,9 @@ impl Level {
                         if self.stats.ammo != 0 && attack_down && self.fire_held { self.attack_frame -= 2; }
                     }
                     if self.stats.ammo == 0 { self.attack_frame += 1; }
-                    else { self.gun_attack(); self.stats.ammo -= 1; }
+                    else { self.gun_attack(live_aim); self.stats.ammo -= 1; }
                 }
-                2 => self.knife_attack(),
+                2 => self.knife_attack(live_aim),
                 3 => { if self.stats.ammo != 0 && attack_down { self.attack_frame -= 2; } }
                 _ => {}
             }
@@ -892,6 +897,41 @@ impl Level {
             self.attack_frame += 1;
             self.weapon_frame = ATTACKINFO[self.stats.weapon as usize][self.attack_frame as usize].2;
         }
+    }
+
+    /// A signed bearing relative to the live player angle (east=0, north=90).
+    fn bearing_error(&self, x: i32, y: i32) -> (f64, f64) {
+        let dx = (x-self.player.x) as f64;
+        let dy = (self.player.y-y) as f64;
+        let bearing = dy.atan2(dx).to_degrees();
+        let error = (bearing-self.player.angle as f64+180.0).rem_euclid(360.0)-180.0;
+        (error,dx.hypot(dy)/TILEGLOBAL as f64)
+    }
+
+    fn live_target(&self, cone: f64, range: f64) -> Option<(usize,f64,f64)> {
+        let mut best: Option<(usize,f64,f64)> = None;
+        for (i,a) in self.actors.iter().enumerate() {
+            if a.removed || a.flags & FL_SHOOTABLE == 0 { continue; }
+            let (error,dist)=self.bearing_error(a.x,a.y);
+            if dist <= 0.0 || dist > range || error.abs() > cone || !self.check_line(i) { continue; }
+            if best.is_none_or(|(_,_,d)| dist < d) { best=Some((i,error,dist)); }
+        }
+        best
+    }
+
+    /// Small correction per tic, with a narrow acquisition cone. No tracking
+    /// behind the player, through walls, or across the entire screen.
+    pub fn touch_aim_assist(&mut self) {
+        let range=if self.stats.weapon==0 {1.5} else {12.0};
+        let Some((_,error,_))=self.live_target(12.0,range) else {return;};
+        let limit=(self.tics.max(0) as f64 * 0.65).min(5.0);
+        let step=(error*0.35).clamp(-limit,limit).round() as i32;
+        self.player.angle=(self.player.angle+step).rem_euclid(ANGLES as i32);
+    }
+
+    pub fn autofire_target(&self) -> bool {
+        let range=if self.stats.weapon==0 {1.5} else {18.0};
+        self.live_target(5.0,range).is_some()
     }
 
     fn closest_target(&self) -> Option<(usize, i32)> {
@@ -908,18 +948,22 @@ impl Level {
         best
     }
 
-    fn knife_attack(&mut self) {
+    fn knife_attack(&mut self, live_aim: bool) {
         self.snd(snd::ATKKNIFESND);
-        if let Some((k, dist)) = self.closest_target() {
+        let target = if live_aim { self.live_target(7.0, 1.5).map(|(k,_,d)| (k,(d*TILEGLOBAL as f64) as i32)) } else { self.closest_target() };
+        if let Some((k, dist)) = target {
             if dist <= 0x18000 { let d = self.rnd() >> 4; self.damage_actor(k, d); }
         }
     }
 
-    fn gun_attack(&mut self) {
+    fn gun_attack(&mut self, live_aim: bool) {
         let (px, py) = (self.player.x, self.player.y);
         self.flash(px, py, 0.8, 7.0, 6);
         self.snd(match self.stats.weapon { 1 => snd::ATKPISTOLSND, 2 => snd::ATKMACHINEGUNSND, _ => snd::ATKGATLINGSND });
         self.madenoise = true;
+        let k = if live_aim {
+            let Some((k,_,_)) = self.live_target(7.0, 90.0) else { return; }; k
+        } else {
         let mut viewdist = i32::MAX;
         let mut closest: Option<usize> = None;
         let centerx = VIEW_W_C / 2 - 1;
@@ -936,7 +980,8 @@ impl Level {
             if closest == old { return; }
             if self.check_line(closest.unwrap()) { break; }
         }
-        let k = closest.unwrap();
+        closest.unwrap()
+        };
         let a = &self.actors[k];
         let dx = (a.tilex - self.player.tilex).abs();
         let dy = (a.tiley - self.player.tiley).abs();
