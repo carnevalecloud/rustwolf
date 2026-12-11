@@ -352,6 +352,8 @@ def main():
     # Old generated custom assets must never silently override the original game.
     if os.path.isdir(out) and any(n.upper().startswith(('VSWAP.', 'GAMEPAL.')) for n in os.listdir(out)):
         raise SystemExit('Remove stale FOTR VSWAP/GAMEPAL files from the output directory first.')
+    if os.path.realpath(sys.argv[1]) == os.path.realpath(out):
+        raise SystemExit('Output directory must differ from original game data directory.')
     write_maps(sys.argv[1], out, levels)
     print('Wrote map-only preview to', os.path.abspath(out))
 
