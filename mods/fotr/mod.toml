@@ -1,0 +1,4 @@
+# Wolfenstein 3D: Fall of the Reich -- Episode 1, Level 1 "Breakout" (work in progress).
+# Needs the generated data files in this folder: run tools/fotr_build.py <your Wolf3D data folder>.
+title = "Fall of the Reich"
+description = "Breakout: a new first level with the Gefreiter, a veteran guard with his own sprites."

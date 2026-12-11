@@ -21,6 +21,11 @@ pub const FL_ATTACKMODE: u8 = 16;
 pub const FL_FIRSTATTACK: u8 = 32;
 pub const FL_AMBUSH: u8 = 64;
 pub const FL_NONMARK: u8 = 128;
+/// Fall of the Reich: marks a guard-class actor that is a Gefreiter (own sprites, tougher, 150 points).
+pub const FL_GEFREITER: u8 = 2;
+/// First shape and last shape of a guard's sprites; a Gefreiter uses the same frames from the end of the sprite pages.
+pub const GRD_FIRST: usize = 50;
+pub const GRD_LAST: usize = 98;
 
 pub const SPDPATROL: i32 = 512;
 pub const SPDDOG: i32 = 1500;
@@ -151,6 +156,16 @@ impl Level {
         a.flags |= FL_SHOOTABLE;
     }
 
+    /// Turns the guard just spawned into a Gefreiter: veteran, 60% more hit points.
+    fn make_gefreiter(&mut self) {
+        if let Some(a) = self.actors.last_mut() {
+            if a.class == Class::Guard {
+                a.flags |= FL_GEFREITER;
+                a.hitpoints = (a.hitpoints * 8 + 4) / 5;
+            }
+        }
+    }
+
     pub fn spawn_boss(&mut self, tx: usize, ty: usize) {
         let i = self.spawn_new_obj(tx, ty, st::BOSSSTAND);
         let hp = crate::modcfg::scale(STARTHP[self.difficulty][4], crate::modcfg::get().enemy_health_pct);
@@ -218,6 +233,8 @@ impl Level {
             130..=133 | 166..=169 | 202..=205 => { if tier(&mut tile, 36, 130, 133) { self.spawn_patrol(Enemy::Ss, x, y, tile - 130); } }
             134..=137 | 170..=173 | 206..=209 => { if tier(&mut tile, 36, 134, 137) { self.spawn_stand(Enemy::Dog, x, y, tile - 134); } }
             138..=141 | 174..=177 | 210..=213 => { if tier(&mut tile, 36, 138, 141) { self.spawn_patrol(Enemy::Dog, x, y, tile - 138); } }
+            270..=273 => { self.spawn_stand(Enemy::Guard, x, y, tile - 270); self.make_gefreiter(); }
+            274..=277 => { self.spawn_patrol(Enemy::Guard, x, y, tile - 274); self.make_gefreiter(); }
             214 => self.spawn_boss(x, y),
             216..=219 | 234..=237 | 252..=255 => { if tier(&mut tile, 18, 216, 219) { self.spawn_stand(Enemy::Mutant, x, y, tile - 216); } }
             220..=223 | 238..=241 | 256..=259 => { if tier(&mut tile, 18, 220, 223) { self.spawn_patrol(Enemy::Mutant, x, y, tile - 220); } }
@@ -641,7 +658,7 @@ impl Level {
         self.actors[i].tilex = tx as i32;
         self.actors[i].tiley = ty as i32;
         match self.actors[i].class {
-            Class::Guard => { self.give_points_kill(100); self.new_state(i, st::GRDDIE1 as i32); self.place_item(Bonus::Clip2, tx, ty); }
+            Class::Guard => { let pts = if self.actors[i].flags & FL_GEFREITER != 0 { 150 } else { 100 }; self.give_points_kill(pts); self.new_state(i, st::GRDDIE1 as i32); self.place_item(Bonus::Clip2, tx, ty); }
             Class::Officer => { self.give_points_kill(400); self.new_state(i, st::OFCDIE1 as i32); self.place_item(Bonus::Clip2, tx, ty); }
             Class::Mutant => { self.give_points_kill(700); self.new_state(i, st::MUTDIE1 as i32); self.place_item(Bonus::Clip2, tx, ty); }
             Class::Ss => {

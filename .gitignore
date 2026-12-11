@@ -3,3 +3,9 @@
 *.keystore
 /data
 *.sav
+
+# Fall of the Reich: generated from the user's own game data, not redistributable
+/mods/fotr/VSWAP.*
+/mods/fotr/GAMEMAPS.*
+/mods/fotr/MAPHEAD.*
+__pycache__/

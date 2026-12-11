@@ -334,7 +334,13 @@ impl Renderer {
                 while angle < 0 { angle += ANGLES as i32; }
                 shape += if st.rotate == 2 { 4 * (angle / (ANGLES as i32 / 2)) } else { angle / (ANGLES as i32 / 8) };
             }
-            vis.push(Vis { viewx: vx, height, shape: shape as usize, wx: a.x as f32 / TILEGLOBAL as f32, wy: a.y as f32 / TILEGLOBAL as f32 });
+            let mut shape = shape as usize;
+            if a.flags & crate::actors::FL_GEFREITER != 0 && (crate::actors::GRD_FIRST..=crate::actors::GRD_LAST).contains(&shape) {
+                // Gefreiter frames are the last 49 sprite pages of the mod's VSWAP
+                let n = vs.sound_start - vs.sprite_start;
+                if n >= 436 + 49 { shape = n - 49 + (shape - crate::actors::GRD_FIRST); }
+            }
+            vis.push(Vis { viewx: vx, height, shape, wx: a.x as f32 / TILEGLOBAL as f32, wy: a.y as f32 / TILEGLOBAL as f32 });
         }
         for (k, v, nx, vx, h) in visible_flags {
             let a = &mut lv.actors[k];

@@ -263,7 +263,7 @@ impl Level {
                 match tile {
                     23..=70 => self.spawn_static(x, y, (tile - 23) as usize),
                     98 => self.stats.secret_total += 1,
-                    108..=259 => self.spawn_enemy_tile(x, y, tile as i32),
+                    108..=259 | 270..=277 => self.spawn_enemy_tile(x, y, tile as i32),
                     _ => {}
                 }
             }

@@ -78,3 +78,11 @@ Android uses a larger audio buffer (2048 frames) against underruns.
   Without `WOLF_DATA_DIR` the APK has no game data; copy `VSWAP.*`, `MAPHEAD.*`, `GAMEMAPS.*`, `VGAGRAPH.*`, `VGAHEAD.*`,
   `VGADICT.*`, `AUDIOT.*`, `AUDIOHED.*` to the folder above. Do not distribute an APK with data you may not redistribute.
 - Not tested on a device or emulator (none available when this was written).
+
+## Fall of the Reich (mod `fotr`)
+
+Fan campaign from `Wolfenstein_3D_Fall_of_the_Reich_Master_Plan.docx`, built on this port instead of ECWolf. Currently: Episode 1 Level 1 "Breakout"
+and the Gefreiter (a guard-class veteran: +60% hit points, 150 points, own 49 sprites, info-plane tiles 270-273 standing / 274-277 patrol).
+Generate the data from your own game files (they are not shipped): `python3 tools/fotr_build.py <data dir>` (needs Pillow + numpy) writes
+`mods/fotr/{VSWAP,MAPHEAD,GAMEMAPS}.*`, then run `wolf3d --mod fotr <data dir>`. Sources: `mods/fotr/src/gefreiter_sheet.jpeg`, `tools/fotr_sprites.py`
+(sheet -> denoised, guard-palette 64x64 frames appended after the original sprite pages), the level in `tools/fotr_build.py` (`build_level`, validated for reachability).

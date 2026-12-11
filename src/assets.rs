@@ -3,7 +3,20 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const MAPPLANES: usize = 3;
-pub const PALETTE_6BIT: &[u8; 768] = include_bytes!("gamepal.bin");
+const BASE_PALETTE_6BIT: &[u8; 768] = include_bytes!("gamepal.bin");
+
+static PALETTE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+
+/// Chooses the VGA palette (6-bit) once at start: the original game's, or a mod's own `GAMEPAL.BIN` (768 bytes).
+pub fn init_palette(dir: &Path) {
+    let p = match crate::modcfg::find_data_file(dir, "GAMEPAL").and_then(|p| fs::read(p).ok()) {
+        Some(b) if b.len() == 768 => b,
+        _ => BASE_PALETTE_6BIT.to_vec(),
+    };
+    let _ = PALETTE.set(p);
+}
+
+pub fn palette_6bit() -> &'static [u8] { PALETTE.get().map(|v| v.as_slice()).unwrap_or(BASE_PALETTE_6BIT) }
 
 fn rd16(b: &[u8], o: usize) -> u16 { u16::from_le_bytes([b[o], b[o + 1]]) }
 fn rd32(b: &[u8], o: usize) -> u32 { u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]) }

@@ -42,7 +42,7 @@ pub fn find_data_dir() -> Option<PathBuf> {
 
 /// Palette with the original red (damage) / white (pickup) shifts applied.
 fn make_palette(red: i32, white: i32) -> [u32; 256] {
-    let p = assets::PALETTE_6BIT;
+    let p = assets::palette_6bit();
     let mut out = [0u32; 256];
     for i in 0..256 {
         let mut c = [p[i * 3] as i32, p[i * 3 + 1] as i32, p[i * 3 + 2] as i32];
@@ -81,6 +81,7 @@ pub fn run() -> Result<(), String> {
     platform::extract_bundled_data();
     let dir = find_data_dir().ok_or("Game data not found. Pass the directory containing VSWAP.* as argument or set WOLF3D_DATA")?;
     modcfg::init(&dir)?;
+    assets::init_palette(&dir);
     let ext = assets::detect_extension(&dir).unwrap();
     println!("Using data in {} (.{})", dir.display(), ext);
     let vswap = assets::Vswap::load(&dir)?;
