@@ -82,6 +82,18 @@ fn restart_level(map: assets::MapData, old: &game::Level, mapnum: usize, game_ov
     Ok(lv)
 }
 
+// Campaign preview uses the original article renderer and stock art.
+fn fotr_article(level: &game::Level, mapnum: usize, ending: bool) -> Option<text::Article> {
+    if !modcfg::get().names.iter().any(|n| n == "fotr") { return None; }
+    let story = match (mapnum, level.map.name.as_str(), ending) {
+        (0, "Breakout", false) => "^P\nFALL OF THE REICH\n\nEPISODE ONE\nESCAPE FROM EISENBURG\n\n1944. Captured behind enemy lines, you awaken in a prison cell. Intelligence reports point to a network of secret installations.\n\nFind a way out.\n\nENTER to begin.\n^E\n",
+        (1, "Lockdown", false) => "^P\nLOCKDOWN\n\nThe alarm echoes through the castle. You have escaped the cells, but the detention offices stand between you and the inner fortress.\n\nFind the keys and reach the next elevator.\n\nENTER to continue.\n^E\n",
+        (1, "Lockdown", true) => "^P\nEND OF PREVIEW\n\nThe security wing is behind you. The trail leads deeper into Eisenburg, toward the records of a secret operation.\n\nThe story continues in the next chapter.\n\nENTER to finish.\n^E\n",
+        _ => return None,
+    };
+    Some(text::Article::new(story.as_bytes().to_vec()))
+}
+
 enum OverlayKind { Victory, Scores { edit: Option<(usize, String)> }, Text { art: text::Article, page: usize, end: bool } }
 /// Full-screen screens shown over the game: the victory screen and the high-score table.
 struct Overlay { kind: OverlayKind, tics: i32, post_game: bool }
@@ -257,6 +269,11 @@ pub fn run() -> Result<(), String> {
                     level = load(0)?;
                     inter = None; dead_tics = 0; in_game = true;
                     menu = None; music_for = None;
+                    if gfx.is_some() {
+                        if let Some(art) = fotr_article(&level, mapnum, false) {
+                            overlay = Some(Overlay { kind: OverlayKind::Text { art, page: 0, end: false }, tics: 0, post_game: false });
+                        }
+                    }
                 }
                 A::Fx(on) => { if let Some(a) = audio.as_mut() { a.sound_on = on; } }
                 A::Enhanced(on) => { if let Some(a) = audio.as_ref() { a.set_enhanced(on); } audio::save_enhanced(on); }
@@ -343,7 +360,12 @@ pub fn run() -> Result<(), String> {
                     for &k in &pressed {
                         match k {
                             Scancode::Up | Scancode::PageUp | Scancode::Left => { if *page > 0 { *page -= 1; } }
-                            Scancode::Return | Scancode::KpEnter | Scancode::Down | Scancode::PageDown | Scancode::Right => { if *page + 1 < art.num_pages() { *page += 1; } }
+                            Scancode::Return | Scancode::KpEnter | Scancode::Down | Scancode::PageDown | Scancode::Right => {
+                                if *page + 1 < art.num_pages() { *page += 1; }
+                                else if matches!(k, Scancode::Return | Scancode::KpEnter) && fotr_article(&level, mapnum, *end).is_some() {
+                                    if *end { to_scores = Some(hs.check(level.stats.score, mapnum as i32 + 1)); } else { finish = true; }
+                                }
+                            }
                             Scancode::Escape => { if *end { to_scores = Some(hs.check(level.stats.score, mapnum as i32 + 1)); } else { finish = true; } }
                             _ => {}
                         }
@@ -389,15 +411,21 @@ pub fn run() -> Result<(), String> {
                 level.give_points_pub(award);
                 // next map: secret floor returns to the level after the one it was entered from
                 let next = if mapnum == 9 { 1 } else if level.exit == Some(game::Exit::Secret) { 9 } else { mapnum + 1 };
-                match maps.load_map(next) {
+                if let Some(art) = fotr_article(&level, mapnum, true) {
+                    level.exit = None;
+                    overlay = Some(Overlay { kind: OverlayKind::Text { art, page: 0, end: true }, tics: 0, post_game: true });
+                } else { match maps.load_map(next) {
                     Some(_) => {
                         let mut nl = load(next)?;
                         nl.carry_over(&level);
                         level = nl;
                         mapnum = next;
+                        if let Some(art) = fotr_article(&level, mapnum, false) {
+                            overlay = Some(Overlay { kind: OverlayKind::Text { art, page: 0, end: false }, tics: 0, post_game: false });
+                        }
                     }
                     None => { let mut nl = load(0)?; nl.carry_over(&level); level = nl; mapnum = 0; }
-                }
+                } }
             }
         } else if let Some(ex) = level.exit {
             if ex == game::Exit::Victory && gfx.is_some() {
