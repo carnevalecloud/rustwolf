@@ -147,7 +147,7 @@ def build_lockdown():
     L = Lvl()
     rooms = [
         (7,47,14,54,8,9), (16,48,39,51,8,9),
-        (18,41,24,46,8,9), (27,41,33,46,8,9),
+        (18,42,24,46,8,9), (27,42,33,46,8,9),
         (18,53,24,58,17,17), (27,53,35,58,17,17),
         (41,45,50,54,1,2), (42,31,49,43,1,2),
         (36,21,51,29,12,12), (28,33,40,40,17,17),
@@ -217,8 +217,12 @@ def finish(L):
     for y in range(N):
         for x in range(N):
             if L.floor[y, x] and 90 <= L.p0[y, x] <= 101: out[y, x] = L.p0[y, x]
-    # the level border must be solid
-    assert (out[0] < 90).all() and (out[:, 0] < 90).all()
+    # All four edges remain solid. Normal elevator pads must not use secret area 107.
+    assert (out[0] < 90).all() and (out[-1] < 90).all() and (out[:, 0] < 90).all() and (out[:, -1] < 90).all()
+    for y, x in np.argwhere(out == 21):
+        for dx in (-1, 1):
+            if out[y, x + dx] == 107: out[out == 107] = 107 + n
+    assert np.max(out) <= 143
     return out, area
 
 def ascii_dump(L, out):
@@ -242,7 +246,7 @@ def ascii_dump(L, out):
         rows.append(r)
     return '\n'.join(rows)
 
-def reach_check(L, out):
+def reach_check(L, out, blocked=()):
     """BFS from start; keys unlock doors in order. Everything in objects must be reachable."""
     start = tuple(int(v) for v in np.argwhere((L.p1 >= 19) & (L.p1 <= 22))[0][::-1])
     have = set(); changed = True
@@ -261,12 +265,12 @@ def reach_check(L, out):
                 if 94 <= t <= 95 and 'silver' not in have: continue
                 seen.add((nx, ny)); st.append((nx, ny))
         for (x, y) in seen:
-            if L.p1[y, x] == 43 and 'gold' not in have: have.add('gold'); changed = True
-            if L.p1[y, x] == 44 and 'silver' not in have: have.add('silver'); changed = True
+            if L.p1[y, x] == 43 and 'gold' not in have and 'gold' not in blocked: have.add('gold'); changed = True
+            if L.p1[y, x] == 44 and 'silver' not in have and 'silver' not in blocked: have.add('silver'); changed = True
     # pushwall secrets: reachable if the wall's front cell is reachable
     for y in range(N):
         for x in range(N):
-            if L.p1[y, x] == 98:
+            if not blocked and L.p1[y, x] == 98:
                 if not any((x + dx, y + dy) in seen for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1))): raise SystemExit(f'pushwall at {(x,y)} unreachable')
     # push-wall interiors are reached only through the wall: add the closet cells
     missing = []
@@ -275,7 +279,7 @@ def reach_check(L, out):
             o = L.p1[y, x]
             if (23 <= o < 98 or 108 <= o <= 259 or o == 124) and L.floor[y, x] and (x, y) not in seen: missing.append((x, y, int(o)))
     elev = [(x, y) for y in range(N) for x in range(N) if out[y, x] == 21]
-    ok = any((x + dx, y + dy) in seen for (x, y) in elev for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)))
+    ok = any((x + dx, y) in seen for (x, y) in elev for dx in (-1, 1))
     return missing, ok, have
 
 # ------------------------------------------------------------------ data file writers
@@ -336,6 +340,9 @@ def main():
         assert not np.any(L.p1 >= 270), 'custom actor tile'
         if missing or not ok or have != {'gold', 'silver'}:
             raise SystemExit(f'{name}: validation failed: {missing}, exit={ok}, keys={have}')
+        for key in ('gold', 'silver'):
+            _, bypass, _ = reach_check(L, p0, blocked=(key,))
+            if bypass: raise SystemExit(f'{name}: exit bypasses {key} lock')
         print(f'{name}: {int(area.max())+1} areas, keys={sorted(have)}, exit reachable')
         levels.append((p0, L.p1, name))
     if len(sys.argv) == 2 and sys.argv[1] == '--validate': return
