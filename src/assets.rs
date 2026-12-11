@@ -41,6 +41,7 @@ impl Vswap {
     pub fn sprite(&self, n: usize) -> &[u8] { &self.chunks[self.sprite_start + n] }
 }
 
+#[derive(Clone)]
 pub struct MapData {
     pub name: String,
     pub width: usize,

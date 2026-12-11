@@ -55,7 +55,7 @@ fn huff_expand(src: &[u8], len: usize, nodes: &[(u16, u16)]) -> Vec<u8> {
     let mut node = 254usize;
     'outer: for &byte in src {
         for bit in 0..8 {
-            let n = nodes[node];
+            let Some(&n) = nodes.get(node) else { return out; };
             let next = if (byte >> bit) & 1 == 0 { n.0 } else { n.1 };
             if next < 256 {
                 out.push(next as u8);
@@ -103,23 +103,32 @@ impl Gfx {
     }
 
     fn chunk_bytes(&self, chunk: usize) -> Option<&[u8]> {
-        let start = self.starts[chunk];
+        let start = *self.starts.get(chunk)?;
         if start < 0 { return None; }
         let mut next = chunk + 1;
         while next < self.starts.len() && self.starts[next] < 0 { next += 1; }
-        let end = self.starts[next.min(self.starts.len() - 1)];
-        Some(&self.data[start as usize..end as usize])
+        let end = self.starts.get(next).copied().unwrap_or(self.data.len() as i64);
+        if end < start { return None; }
+        self.data.get(start as usize..end as usize)
     }
 
     pub fn chunk_id(&self, name: &str) -> usize { *self.names.get(name).unwrap_or_else(|| panic!("unknown graphic {}", name)) }
 
     /// Returns the picture for a chunk number, decoding it on first use.
     pub fn pic(&mut self, chunk: usize) -> &Pic {
+        self.try_pic(chunk).expect("missing picture")
+    }
+
+    /// Optional UI assets (including the death portrait) may be absent in
+    /// different data releases. A missing or malformed picture is not fatal.
+    pub fn try_pic(&mut self, chunk: usize) -> Option<&Pic> {
         if !self.cache.contains_key(&chunk) {
-            let raw = self.chunk_bytes(chunk).expect("missing chunk");
-            let expanded = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+            let raw = self.chunk_bytes(chunk)?;
+            let expanded = u32::from_le_bytes(raw.get(..4)?.try_into().ok()?) as usize;
+            let (w,h) = *self.pictable.get(chunk.checked_sub(self.info.startpics)?)?;
+            if w == 0 || h == 0 || w % 4 != 0 || w.checked_mul(h)? != expanded || expanded > 1024*1024 { return None; }
             let planar = huff_expand(&raw[4..], expanded, &self.nodes);
-            let (w, h) = self.pictable[chunk - self.info.startpics];
+            if planar.len()!=expanded {return None;}
             // planar (4 planes of w/4 x h) to linear
             let pw = w / 4;
             let mut data = vec![0u8; w * h];
@@ -134,7 +143,7 @@ impl Gfx {
             }
             self.cache.insert(chunk, Pic { w, h, data });
         }
-        &self.cache[&chunk]
+        self.cache.get(&chunk)
     }
 
     /// Expanded bytes of a non-picture chunk (text articles).

@@ -100,6 +100,8 @@ pub const SPR_STAT_0: usize = 2;
 
 pub struct Level {
     pub map: MapData,
+    /// Immutable source layout; setup and pushwalls mutate the live map.
+    pub restart_map: MapData,
     pub tilemap: [[u8; MAPSIZE]; MAPSIZE],
     pub actorat: [[Blocker; MAPSIZE]; MAPSIZE],
     pub spotvis: [[bool; MAPSIZE]; MAPSIZE],
@@ -183,6 +185,7 @@ impl Level {
             use_held: false,
             anglefrac: 0,
             mapnum,
+            restart_map: map.clone(),
             map,
         };
         lv.setup();
@@ -512,6 +515,7 @@ impl Level {
     /// Port of GetBonus; returns true if the item was taken.
     pub fn get_bonus(&mut self, i: usize) -> bool {
         use Bonus::*;
+        if self.dead || self.stats.health <= 0 { return false; }
         let Some(b) = self.statics[i].bonus else { return false };
         let s = &self.stats;
         match b {

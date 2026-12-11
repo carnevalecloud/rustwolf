@@ -65,11 +65,21 @@ fn respawn(maps: &assets::Maps, old: &game::Level, mapnum: usize) -> Result<(gam
     let lives = old.stats.lives - 1;
     let game_over = lives < 0;
     let mapnum = if game_over { 0 } else { mapnum };
-    let mut lv = game::Level::new(maps.load_map(mapnum).ok_or("no such map")?, mapnum)?;
+    let map = if game_over {
+        maps.load_map(mapnum).ok_or("no such map")?
+    } else {
+        old.restart_map.clone()
+    };
+    Ok((restart_level(map, old, mapnum, game_over, lives)?, mapnum))
+}
+
+fn restart_level(map: assets::MapData, old: &game::Level, mapnum: usize, game_over: bool, lives: i32) -> Result<game::Level, String> {
+    let mut lv = game::Level::new(map, mapnum)?;
+    lv.difficulty = old.difficulty;
     lv.stats.lives = if game_over { modcfg::get().lives } else { lives };
     lv.stats.score = if game_over { 0 } else { old.old_score };
     lv.old_score = lv.stats.score;
-    Ok((lv, mapnum))
+    Ok(lv)
 }
 
 enum OverlayKind { Victory, Scores { edit: Option<(usize, String)> }, Text { art: text::Article, page: usize, end: bool } }
@@ -413,7 +423,23 @@ pub fn run() -> Result<(), String> {
                     if row.is_none() { hs.save(); }
                     overlay = Some(Overlay { kind: OverlayKind::Scores { edit: row.map(|r| (r, String::new())) }, tics: 0, post_game: true });
                     dead_tics = 0;
-                } else { let (l, n) = respawn(&maps, &level, mapnum)?; level = l; mapnum = n; dead_tics = 0; }
+                } else {
+                    match respawn(&maps, &level, mapnum) {
+                        Ok((l,n)) => { level=l; mapnum=n; music_for=None; }
+                        Err(e) => {
+                            eprintln!("respawn failed: {e}");
+                            // Keep the application alive and recover to a fresh map
+                            // instead of returning an error from SDL_main.
+                            if let Ok(l)=restart_level(level.restart_map.clone(), &level, mapnum, true, 0) {
+                                level=l; music_for=None;
+                            } else if gfx.is_some() {
+                                menu=Some(menu::Menu::new(false, audio.as_ref().map_or(true,|a|a.sound_on), audio.as_ref().map_or(true,|a|a.music_on), save::slot_names(),vset,ctl));
+                                in_game=false;
+                            } else { break 'main; }
+                        }
+                    }
+                    dead_tics=0;
+                }
             }
         } else {
             level.move_doors();
@@ -441,6 +467,7 @@ pub fn run() -> Result<(), String> {
             }
             level.player_weapon_tick_with_aim(attack, wk, touch_assist || autofire);
             level.run_actors();
+            if level.dead { level.attacking=false; level.fire_held=false; level.weapon_frame=0; }
             level.update_lights(tics);
             if std::env::var("WOLF_FLASH").is_ok() { let (px, py) = (level.player.x, level.player.y); level.flash(px, py, 0.8, 7.0, 6); }
         }
@@ -577,5 +604,32 @@ pub extern "C" fn SDL_main(_argc: std::os::raw::c_int, _argv: *mut *mut std::os:
     match run() {
         Ok(()) => 0,
         Err(e) => { platform::fatal(&e); 1 }
+    }
+}
+
+#[cfg(test)]
+mod death_tests {
+    use super::*;
+    #[test]
+    fn death_restarts_original_map_and_clears_transient_state() {
+        let mut p0=vec![1u16;64*64]; let mut p1=vec![0u16;64*64];
+        for y in 10..18 { for x in 10..18 {p0[y*64+x]=108;} }
+        p1[12*64+12]=20; p1[13*64+12]=48;
+        let map=assets::MapData{name:"respawn test".into(),width:64,height:64,planes:[p0,p1,vec![0;64*64]]};
+        let mut old=game::Level::new(map,3).unwrap();
+        old.difficulty=2;old.stats.lives=2;old.old_score=100;old.stats.score=900;
+        old.stats.ammo=0;old.stats.keys=3;old.attacking=true;
+        old.map.planes[0][12*64+13]=1;
+        old.take_damage(10000);
+        assert!(old.dead);
+        assert!(!old.get_bonus(0));
+        let fresh=restart_level(old.restart_map.clone(),&old,3,false,old.stats.lives-1).unwrap();
+        assert!(!fresh.dead && !fresh.attacking && !fresh.fire_held);
+        assert_eq!(fresh.stats.health,100);
+        assert_eq!(fresh.stats.lives,1);
+        assert_eq!(fresh.stats.keys,0);
+        assert_eq!(fresh.stats.score,100);
+        assert_eq!(fresh.map.planes[0][12*64+13],108);
+        assert_eq!(fresh.difficulty,2);
     }
 }

@@ -52,7 +52,8 @@ impl HighScores {
         screen[10 * 320..34 * 320].fill(0);
         screen[32 * 320..33 * 320].fill(0x2c);
         let blit = |screen: &mut [u8], g: &mut Gfx, name: &str, x: usize, y: usize| {
-            let p = g.pic_named(name);
+            let id=g.chunk_id(name);
+            let Some(p)=g.try_pic(id) else {return;};
             for row in 0..p.h { for col in 0..p.w {
                 if x + col < 320 && y + row < 200 { screen[(y + row) * 320 + x + col] = p.data[row * p.w + col]; }
             } }
@@ -62,7 +63,7 @@ impl HighScores {
         blit(screen, g, "C_LEVELPIC", 160, 68);
         blit(screen, g, "C_SCOREPIC", 224, 68);
         let f = g.font(0);
-        let fixed = |n: i32| -> Vec<u8> { n.to_string().bytes().map(|c| c + (129 - b'0')).collect() };
+        let fixed = |n: i32| -> Vec<u8> { n.max(0).to_string().bytes().map(|c| c + (129 - b'0')).collect() };
         for (i, s) in self.list.iter().enumerate() {
             let y = 76 + 16 * i as i32;
             let name = match editing { Some((r, t)) if r == i => format!("{}_", t), _ => s.name.clone() };

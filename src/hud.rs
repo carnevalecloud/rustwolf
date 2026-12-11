@@ -4,7 +4,8 @@ use crate::gfx::Gfx;
 use crate::render::{SCREEN_W, VIEW_H};
 
 fn blit(screen: &mut [u8], g: &mut Gfx, id: usize, x: usize, y: usize) {
-    let p = g.pic(id);
+    let Some(p) = g.try_pic(id) else { return; };
+    if x >= SCREEN_W { return; }
     for row in 0..p.h {
         if y + row >= 200 { break; }
         let n = p.w.min(SCREEN_W - x);
@@ -13,7 +14,7 @@ fn blit(screen: &mut [u8], g: &mut Gfx, id: usize, x: usize, y: usize) {
 }
 
 fn number(screen: &mut [u8], g: &mut Gfx, x: usize, y: usize, mut width: usize, n: i32) {
-    let s = n.to_string();
+    let s = n.max(0).to_string();
     let len = s.len();
     let (mut x, y) = (x, VIEW_H + y);
     let blank = g.chunk_id("N_BLANKPIC");
@@ -43,6 +44,8 @@ pub fn draw_status(screen: &mut [u8], g: &mut Gfx, lv: &Level) {
     } else {
         g.chunk_id("FACE8APIC")
     };
+    // Some data editions omit the death face; use the most injured face instead.
+    let face = if g.try_pic(face).is_some() { face } else { g.chunk_id("FACE7APIC") };
     blit(screen, g, face, 17 * 8, VIEW_H + 4);
     number(screen, g, 21, 16, 3, s.health);
     number(screen, g, 27, 16, 2, s.ammo);

@@ -117,6 +117,7 @@ impl Renderer {
             self.draw_wall_column(vs, pixx, &hit, lvl);
         }
         let grabbed = self.draw_sprites(lv, vs, viewx, viewy, vsin, vcos);
+        if lv.dead { return; } // no pickups or weapon overlay after death
         for i in grabbed { lv.get_bonus(i); }
         // player weapon (SimpleScaleShape: full view height, no wall occlusion)
         const WEAPONSCALE: [i32; 4] = [crate::states::spr::KNIFEREADY, crate::states::spr::PISTOLREADY, crate::states::spr::MACHINEGUNREADY, crate::states::spr::CHAINREADY];
