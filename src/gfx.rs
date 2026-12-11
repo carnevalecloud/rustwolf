@@ -48,12 +48,7 @@ pub struct Gfx {
     cache: HashMap<usize, Pic>,
 }
 
-fn find(dir: &Path, stem: &str) -> Option<std::path::PathBuf> {
-    for e in fs::read_dir(dir).ok()?.flatten() {
-        if e.file_name().to_string_lossy().to_uppercase().starts_with(&format!("{}.", stem)) { return Some(e.path()); }
-    }
-    None
-}
+fn find(dir: &Path, stem: &str) -> Option<std::path::PathBuf> { crate::modcfg::find_data_file(dir, stem) }
 
 fn huff_expand(src: &[u8], len: usize, nodes: &[(u16, u16)]) -> Vec<u8> {
     let mut out = Vec::with_capacity(len.min(1 << 20));

@@ -10,7 +10,18 @@ use std::sync::{Arc, Mutex};
 const RATE: u32 = 44100;
 const DIGI_RATE: f32 = 7000.0;
 
-struct Digi { data: Arc<Vec<u8>>, pos: f32, left: f32, right: f32, priority: i32, number: usize }
+/// Length of the fades that remove clicks, in output frames (about 1.5 ms).
+const FADE: u32 = 64;
+/// Music cross-fade step per output frame (about 30 ms to fade out).
+const MUSIC_RAMP: f32 = 1.0 / 1300.0;
+/// Most sounds heard at once in Enhanced mode.
+const MAX_VOICES: usize = 8;
+
+struct Digi { data: Arc<Vec<u8>>, pos: f32, left: f32, right: f32, priority: i32, number: usize,
+              /// frames played (fade-in)
+              age: u32,
+              /// frames of fade-out left once the voice has been replaced or stolen (0 = not releasing)
+              release: u32 }
 
 struct AlFx { data: Arc<AlSound>, idx: usize, timer: f32, priority: i32, number: usize }
 
@@ -20,10 +31,41 @@ struct Music { events: Arc<Vec<(u8, u8, u16)>>, idx: usize, delay: f32 }
 
 struct Mixer {
     opl: Opl2,
-    digi: Option<Digi>,
+    /// Digitized sounds being played: at most one in Original mode (like the DOS game), several in Enhanced mode.
+    voices: Vec<Digi>,
     fx: Option<AlFx>,
     music: Option<Music>,
     music_volume: f32,
+    /// Fades the music out before it is swapped and back in afterwards, so changing songs does not click.
+    music_gain: f32,
+    ramp_down: bool,
+    pending_music: Option<Option<Music>>,
+    /// Enhanced sound: several voices, no priority dropouts, smoother resampling.
+    enhanced: bool,
+}
+
+impl Mixer {
+    /// Starts a digitized sound. Original mode has one voice, like the DOS game: a lower priority sound is dropped,
+    /// otherwise it replaces the old one. Enhanced mode mixes up to `MAX_VOICES`. Whatever is replaced fades out.
+    fn start_digi(&mut self, data: Arc<Vec<u8>>, left: i32, right: i32, prio: i32, number: usize) {
+        let enhanced = self.enhanced;
+        if !enhanced && self.voices.iter().any(|v| v.release == 0 && prio < v.priority) { return; }
+        let keep = if enhanced { MAX_VOICES - 1 } else { 0 };
+        let mut live = 0;
+        for v in self.voices.iter_mut().rev() {
+            if v.release != 0 { continue; }
+            live += 1;
+            if live > keep { v.release = FADE; }
+        }
+        let g = |v: i32| (15 - v.clamp(0, 15)) as f32 / 15.0;
+        self.voices.push(Digi { data, pos: 0.0, left: g(left), right: g(right), priority: prio, number, age: 0, release: 0 });
+    }
+}
+
+/// Gentle limiter: transparent below 0.8, then rounds off instead of hard-clipping into a crackle.
+fn soft_clip(x: f32) -> f32 {
+    let a = x.abs();
+    if a <= 0.8 { x } else { x.signum() * (0.8 + 0.2 * ((a - 0.8) / 0.2).tanh()) }
 }
 
 impl Mixer {
@@ -71,19 +113,43 @@ impl AudioCallback for Callback {
                 let fire = { let fx = m.fx.as_mut().unwrap(); fx.timer += step; if fx.timer >= 1.0 { fx.timer -= 1.0; true } else { false } };
                 if fire { m.service_fx(); }
             }
-            let mut l = m.opl.sample() * m.music_volume;
-            let mut r = l;
-            if let Some(d) = m.digi.as_mut() {
-                let i = d.pos as usize;
-                if i >= d.data.len() { m.digi = None; } else {
-                    let s = (d.data[i] as f32 - 128.0) / 128.0 * 0.7;
-                    l += s * d.left;
-                    r += s * d.right;
-                    d.pos += DIGI_RATE / RATE as f32;
+            // music fade around song changes
+            if m.ramp_down {
+                m.music_gain -= MUSIC_RAMP;
+                if m.music_gain <= 0.0 {
+                    m.music_gain = 0.0;
+                    m.ramp_down = false;
+                    m.opl.reset();
+                    m.music = m.pending_music.take().flatten();
                 }
+            } else if m.music_gain < 1.0 {
+                m.music_gain = (m.music_gain + MUSIC_RAMP).min(1.0);
             }
-            frame[0] = l.clamp(-1.0, 1.0);
-            if frame.len() > 1 { frame[1] = r.clamp(-1.0, 1.0); }
+            let mut l = m.opl.sample() * m.music_volume * m.music_gain * 0.85;
+            let mut r = l;
+            let step = DIGI_RATE / RATE as f32;
+            let enhanced = m.enhanced;
+            for d in m.voices.iter_mut() {
+                let i = d.pos as usize;
+                if i + 1 >= d.data.len() { d.release = 1; d.age = u32::MAX; continue; }
+                let s0 = (d.data[i] as f32 - 128.0) / 128.0;
+                let s = if enhanced {
+                    let s1 = (d.data[i + 1] as f32 - 128.0) / 128.0;
+                    s0 + (s1 - s0) * d.pos.fract()
+                } else { s0 };
+                // fade in at the start, out at a release and over the last few samples
+                let mut env = (d.age.min(FADE) as f32) / FADE as f32;
+                if d.release > 0 { env *= d.release as f32 / FADE as f32; d.release -= 1; if d.release == 0 { d.age = u32::MAX; } }
+                env *= (((d.data.len() - 1) as f32 - d.pos) / (FADE as f32 * step)).clamp(0.0, 1.0);
+                let s = s * 0.7 * env;
+                l += s * d.left;
+                r += s * d.right;
+                d.pos += step;
+                d.age = d.age.saturating_add(1);
+            }
+            m.voices.retain(|d| d.age != u32::MAX);
+            frame[0] = soft_clip(l);
+            if frame.len() > 1 { frame[1] = soft_clip(r); }
         }
     }
 }
@@ -98,6 +164,18 @@ pub struct Audio {
     digimap: [i32; NUMSOUNDS],
     pub music_on: bool,
     pub sound_on: bool,
+}
+
+fn pref_path() -> std::path::PathBuf { crate::save::dir().join("audio.txt") }
+
+/// Whether Enhanced sound is switched on (a setting; the default is the original sound).
+pub fn load_enhanced() -> bool {
+    std::env::var("WOLF_ENHANCED").map(|v| v == "1").unwrap_or_else(|_| std::fs::read_to_string(pref_path()).map_or(false, |t| t.contains("enhanced=1")))
+}
+
+pub fn save_enhanced(on: bool) {
+    let _ = std::fs::create_dir_all(crate::save::dir());
+    let _ = std::fs::write(pref_path(), format!("enhanced={}\n", on as u8));
 }
 
 fn rd16(b: &[u8], o: usize) -> usize { u16::from_le_bytes([b[o], b[o + 1]]) as usize }
@@ -126,7 +204,7 @@ impl Audio {
         }
         // --- AUDIOT chunks
         let find = |stem: &str| -> Option<std::path::PathBuf> {
-            fs::read_dir(dir).ok()?.flatten().find(|e| e.file_name().to_string_lossy().to_uppercase().starts_with(&format!("{}.", stem))).map(|e| e.path())
+            crate::modcfg::find_data_file(dir, stem)
         };
         let head = fs::read(find("AUDIOHED").ok_or("AUDIOHED not found")?).map_err(|e| e.to_string())?;
         let data = fs::read(find("AUDIOT").ok_or("AUDIOT not found")?).map_err(|e| e.to_string())?;
@@ -155,11 +233,16 @@ impl Audio {
             }));
         }
         let mut digimap = [-1i32; NUMSOUNDS];
-        for &(s, d) in DIGIMAP.iter() { digimap[s] = d as i32; }
+        // the shareware episode digitizes only a subset; the rest plays as AdLib effects (see sounds.rs)
+        let shareware = crate::assets::detect_extension(dir).as_deref() == Some("WL1");
+        let map: &[(usize, usize)] = if shareware { &UPLOAD_DIGIMAP } else { &DIGIMAP };
+        for &(s, d) in map.iter() { digimap[s] = d as i32; }
 
-        let mixer = Arc::new(Mutex::new(Mixer { opl: Opl2::new(RATE), digi: None, fx: None, music: None, music_volume: 1.0 }));
+        let mixer = Arc::new(Mutex::new(Mixer { opl: Opl2::new(RATE), voices: Vec::new(), fx: None, music: None, music_volume: 1.0,
+            music_gain: 1.0, ramp_down: false, pending_music: None, enhanced: load_enhanced() }));
         let audio = sdl.audio()?;
-        let spec = AudioSpecDesired { freq: Some(RATE as i32), channels: Some(2), samples: Some(1024) };
+        // phones need a bigger buffer than a desktop to avoid underruns (crackle)
+        let spec = AudioSpecDesired { freq: Some(RATE as i32), channels: Some(2), samples: Some(if cfg!(target_os = "android") { 2048 } else { 1024 }) };
         let device = audio.open_playback(None, &spec, |_| Callback { mixer: mixer.clone() })?;
         device.resume();
         Ok(Audio { mixer, _device: device, digi, priority, adlib, music, digimap, music_on: true, sound_on: true })
@@ -167,8 +250,11 @@ impl Audio {
 
     pub fn is_playing(&self) -> bool {
         let m = self.mixer.lock().unwrap();
-        m.digi.is_some() || m.fx.is_some()
+        !m.voices.is_empty() || m.fx.is_some()
     }
+
+    /// Switches between Original (one digitized voice, like DOS) and Enhanced sound.
+    pub fn set_enhanced(&self, on: bool) { self.mixer.lock().unwrap().enhanced = on; }
 
     /// SD_PlaySound with stereo gains (0..8 attenuation steps like the original position tables).
     pub fn play(&self, sound: usize, left: i32, right: i32) {
@@ -177,13 +263,11 @@ impl Audio {
         let mut m = self.mixer.lock().unwrap();
         let d = self.digimap[sound];
         if d >= 0 && (d as usize) < self.digi.len() {
-            if let Some(cur) = &m.digi { if prio < cur.priority { return; } }
-            let g = |v: i32| (15 - v.clamp(0, 15)) as f32 / 15.0;
-            m.digi = Some(Digi { data: self.digi[d as usize].clone(), pos: 0.0, left: g(left), right: g(right), priority: prio, number: sound });
+            m.start_digi(self.digi[d as usize].clone(), left, right, prio, sound);
             return;
         }
         if let Some(al) = &self.adlib[sound] {
-            if let Some(cur) = &m.fx { if al.priority < cur.priority { return; } }
+            if !m.enhanced { if let Some(cur) = &m.fx { if al.priority < cur.priority { return; } } }
             // load the instrument into channel 0
             let i = &al.inst;
             m.opl.write(0x20, i[0]); m.opl.write(0x23, i[1]);
@@ -198,16 +282,24 @@ impl Audio {
 
     pub fn playing_sound(&self) -> Option<usize> {
         let m = self.mixer.lock().unwrap();
-        m.digi.as_ref().map(|d| d.number).or(m.fx.as_ref().map(|f| f.number))
+        m.voices.last().map(|d| d.number).or(m.fx.as_ref().map(|f| f.number))
     }
 
     pub fn play_music(&self, n: usize) {
         let mut m = self.mixer.lock().unwrap();
-        m.opl.reset();
-        m.music = None;
-        if !self.music_on { return; }
-        if let Some(Some(ev)) = self.music.get(n) {
-            m.music = Some(Music { events: ev.clone(), idx: 0, delay: 0.0 });
+        let next = if !self.music_on { None } else {
+            self.music.get(n).and_then(|e| e.as_ref()).map(|ev| Music { events: ev.clone(), idx: 0, delay: 0.0 })
+        };
+        if m.music.is_none() {
+            m.opl.reset();
+            m.music = next;
+            m.music_gain = 0.0;
+            m.ramp_down = false;
+            m.pending_music = None;
+        } else {
+            // fade the old song out; the mixer swaps in the new one when it is silent
+            m.pending_music = Some(next);
+            m.ramp_down = true;
         }
     }
 
@@ -263,5 +355,68 @@ mod tests {
         let n = (0..NUMSOUNDS).filter(|&s| ch[87 + s].len() > 23).count();
         eprintln!("{n} adlib effects present");
         assert!(n > 40);
+        // shareware has no digitized dog death, so the AdLib effect must exist for it
+        for s in [snd::DOGDEATHSND, snd::NEINSOVASSND, snd::AHHHGSND] { assert!(ch[87 + s].len() > 23, "no adlib data for sound {s}"); }
+        assert!(!UPLOAD_DIGIMAP.iter().any(|&(s, _)| s == snd::DOGDEATHSND));
+    }
+
+    fn test_mixer(enhanced: bool) -> Callback {
+        let m = Mixer { opl: Opl2::new(RATE), voices: Vec::new(), fx: None, music: None, music_volume: 1.0, music_gain: 1.0,
+                        ramp_down: false, pending_music: None, enhanced };
+        Callback { mixer: Arc::new(Mutex::new(m)) }
+    }
+    fn render(cb: &mut Callback, frames: usize) -> Vec<f32> {
+        let mut buf = vec![0.0f32; frames * 2];
+        cb.callback(&mut buf);
+        buf.chunks(2).map(|f| f[0]).collect()
+    }
+    /// Largest jump between neighbouring samples: a click is a big one.
+    fn max_step(x: &[f32]) -> f32 { x.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max) }
+    fn loud(n: usize) -> Arc<Vec<u8>> { Arc::new(vec![255u8; n]) }
+
+    #[test]
+    fn sounds_start_stop_and_replace_without_clicks() {
+        for enhanced in [false, true] {
+            let mut cb = test_mixer(enhanced);
+            cb.mixer.lock().unwrap().start_digi(loud(4000), 0, 0, 5, 1);
+            let mut out = render(&mut cb, 200);
+            assert!(out[0].abs() < 0.02, "starts silent, got {}", out[0]);
+            // a second sound replaces / joins the first in the middle of it
+            cb.mixer.lock().unwrap().start_digi(loud(4000), 0, 0, 5, 2);
+            out.extend(render(&mut cb, 400));
+            assert!(max_step(&out) < 0.05, "enhanced={enhanced}: click of {}", max_step(&out));
+            // a sound that runs out fades before the end
+            let mut cb = test_mixer(enhanced);
+            cb.mixer.lock().unwrap().start_digi(loud(300), 0, 0, 5, 1);
+            let out = render(&mut cb, 3000);
+            assert!(max_step(&out) < 0.05, "enhanced={enhanced}: end click of {}", max_step(&out));
+            assert!(cb.mixer.lock().unwrap().voices.is_empty(), "finished voices are removed");
+        }
+    }
+
+    #[test]
+    fn original_has_one_voice_enhanced_has_many() {
+        let mut cb = test_mixer(false);
+        { let mut m = cb.mixer.lock().unwrap(); m.start_digi(loud(4000), 0, 0, 10, 1); m.start_digi(loud(4000), 0, 0, 5, 2); }
+        render(&mut cb, 10);
+        assert_eq!(cb.mixer.lock().unwrap().voices.iter().map(|v| v.number).collect::<Vec<_>>(), [1], "a lower priority sound is dropped");
+        { let mut m = cb.mixer.lock().unwrap(); m.start_digi(loud(4000), 0, 0, 10, 3); }
+        render(&mut cb, 200);
+        assert_eq!(cb.mixer.lock().unwrap().voices.iter().map(|v| v.number).collect::<Vec<_>>(), [3], "an equal priority sound replaces it");
+
+        let mut cb = test_mixer(true);
+        { let mut m = cb.mixer.lock().unwrap(); m.start_digi(loud(4000), 0, 0, 10, 1); m.start_digi(loud(4000), 0, 0, 5, 2); }
+        render(&mut cb, 200);
+        assert_eq!(cb.mixer.lock().unwrap().voices.len(), 2, "both are heard");
+        { let mut m = cb.mixer.lock().unwrap(); for n in 0..20 { m.start_digi(loud(4000), 0, 0, 1, n); } }
+        render(&mut cb, 200);
+        assert!(cb.mixer.lock().unwrap().voices.len() <= MAX_VOICES);
+    }
+
+    #[test]
+    fn limiter_never_exceeds_full_scale() {
+        for x in [0.0f32, 0.5, 0.8, 1.0, 3.0, -7.0] { assert!(soft_clip(x).abs() <= 1.0); }
+        assert_eq!(soft_clip(0.5), 0.5);
+        assert!(soft_clip(1.5) > soft_clip(1.0));
     }
 }

@@ -2,6 +2,10 @@
 //! d-pad with OK / Back for the menus. In portrait the border between the picture and the control
 //! area is a handle that can be dragged to resize the picture. Drawn over the finished frame;
 //! produces the same inputs as keys.
+//!
+//! Feel (see the tests): the stick is analog with a rescaled dead zone (anything up to the ring walks, pushing
+//! past the ring runs) and its anchor follows a drifting thumb; look drags are normalised to the screen size and accelerate with
+//! flick speed; a thumb on Fire can also turn; buttons accept slightly off-centre taps.
 use sdl2::event::Event;
 use sdl2::keyboard::Scancode;
 use std::collections::HashMap;
@@ -14,6 +18,8 @@ enum Role {
     Stick { ox: f32, oy: f32, x: f32, y: f32 },
     Look { x: f32 },
     Button(Btn),
+    /// The fire button: held = firing, and dragging it also turns.
+    Fire { x: f32 },
     Handle,
 }
 
@@ -25,8 +31,8 @@ pub struct Frame {
     /// -1..1, positive = forward / right.
     pub forward: f32,
     pub side: f32,
-    /// Horizontal look drag in pixels since the last frame.
-    pub look_dx: f32,
+    /// Horizontal look drag since the last frame, in screen units (1.0 = one screen height), with acceleration applied.
+    pub look: f32,
     pub fire: bool,
     pub use_: bool,
     pub weapon_next: bool,
@@ -63,7 +69,37 @@ pub struct Touch {
     cache: HashMap<(Kind, i32, bool), Sprite>,
 }
 
-fn hit(c: Circle, x: f32, y: f32) -> bool { (x - c.x).powi(2) + (y - c.y).powi(2) <= c.r * c.r }
+/// Taps up to 20% outside a button still count.
+fn hit(c: Circle, x: f32, y: f32) -> bool { let r = c.r * 1.2; (x - c.x).powi(2) + (y - c.y).powi(2) <= r * r }
+
+const STICK_DEAD: f32 = 0.12;
+/// Finger distance (in stick radii) at which the anchor starts following; running tops out here.
+const STICK_RUN: f32 = 1.3;
+
+/// Analog stick mapping: `(dx, dy)` is the finger offset in stick radii. The result has length 0..1 where 0.5 is
+/// the original walking speed and 1.0 the running speed: the dead zone is removed, the ring edge is a full walk,
+/// and only a push past the ring ramps up to a run.
+fn stick_axes(dx: f32, dy: f32) -> (f32, f32) {
+    let mag = dx.hypot(dy);
+    if mag <= STICK_DEAD { return (0.0, 0.0); }
+    let f = if mag <= 1.0 { 0.5 * (mag - STICK_DEAD) / (1.0 - STICK_DEAD) } else { 0.5 + 0.5 * ((mag - 1.0) / (STICK_RUN - 1.0)).min(1.0) };
+    (dx / mag * f, dy / mag * f)
+}
+
+/// Look gain for a drag speed `v` (screen heights per tic): slow drags aim precisely, flicks turn up to 2.6x faster.
+fn look_gain(v: f32) -> f32 {
+    let t = ((v - 0.004) / 0.026).clamp(0.0, 1.0);
+    1.0 + 1.6 * t * t * (3.0 - 2.0 * t)
+}
+
+/// Moves a stick anchor so the finger is never further than `reach` from it.
+fn follow(anchor: (f32, f32), finger: (f32, f32), reach: f32) -> (f32, f32) {
+    let (dx, dy) = (finger.0 - anchor.0, finger.1 - anchor.1);
+    let d = dx.hypot(dy);
+    if d <= reach { return anchor; }
+    let k = (d - reach) / d;
+    (anchor.0 + dx * k, anchor.1 + dy * k)
+}
 
 /// The usable rectangle `(x0, y0, width, height)` inside the safe area.
 fn usable(w: f32, h: f32, safe: (i32, i32, i32, i32)) -> (f32, f32, f32, f32) {
@@ -115,15 +151,16 @@ fn buttons(w: f32, h: f32, in_menu: bool, safe: (i32, i32, i32, i32), pic_bottom
         let rf = (u * 0.20).min(zh * 0.26);
         vec![
             (Btn::Fire, Circle { x: px(0.80), y: zy + zh * 0.50, r: rf }),
-            (Btn::Use, Circle { x: px(0.54), y: zy + zh * 0.72, r: rf * 0.66 }),
+            (Btn::Use, Circle { x: px(0.60), y: zy + zh * 0.14, r: rf * 0.6 }),
             (Btn::Weapon, Circle { x: px(0.88), y: zy + zh * 0.12, r: rf * 0.5 }),
             (Btn::Menu, Circle { x: x0 + uw - u * 0.11, y: y0 + u * 0.11, r: u * 0.07 }),
         ]
     } else {
         vec![
-            (Btn::Fire, Circle { x: px(0.88), y: py(0.70), r: u * 0.17 }),
-            (Btn::Use, Circle { x: px(0.88) - u * 0.34, y: py(0.84), r: u * 0.12 }),
-            (Btn::Weapon, Circle { x: px(0.88), y: py(0.38), r: u * 0.10 }),
+            // one column on the right, top to bottom: Use (open), weapon switch, Fire
+            (Btn::Fire, Circle { x: px(0.88), y: py(0.75), r: u * 0.17 }),
+            (Btn::Use, Circle { x: px(0.88), y: py(0.27), r: u * 0.11 }),
+            (Btn::Weapon, Circle { x: px(0.88), y: py(0.47), r: u * 0.09 }),
             (Btn::Menu, Circle { x: x0 + uw - u * 0.11, y: y0 + u * 0.11, r: u * 0.07 }),
         ]
     }
@@ -172,12 +209,12 @@ impl Touch {
                         Btn::Back => self.keys.push(Scancode::Escape),
                         _ => {}
                     }
-                    Role::Button(b)
+                    if b == Btn::Fire { Role::Fire { x: px } } else { Role::Button(b) }
                 } else if in_menu {
                     // any other tap in a menu acts as OK (title screen "press any key", text pages)
                     self.keys.push(Scancode::Return);
                     Role::Look { x: px }
-                } else if px < x0 + uw * 0.42 {
+                } else if px < x0 + uw * 0.42 && !self.fingers.iter().any(|f| matches!(f.role, Role::Stick { .. })) {
                     Role::Stick { ox: px, oy: py, x: px, y: py }
                 } else {
                     Role::Look { x: px }
@@ -186,10 +223,15 @@ impl Touch {
             }
             Event::FingerMotion { finger_id, x, y, .. } => {
                 let (px, py) = (x * wf, y * hf);
+                let (_, _, uw, uh) = usable(wf, hf, self.safe);
+                let reach = unit(uw, uh) * 0.2;
                 if let Some(f) = self.fingers.iter_mut().find(|f| f.id == finger_id) {
                     match &mut f.role {
-                        Role::Stick { x, y, .. } => { *x = px; *y = py; }
-                        Role::Look { x } => { self.look_dx += px - *x; *x = px; }
+                        Role::Stick { ox, oy, x, y } => {
+                            *x = px; *y = py;
+                            (*ox, *oy) = follow((*ox, *oy), (px, py), reach * STICK_RUN);
+                        }
+                        Role::Look { x } | Role::Fire { x } => { self.look_dx += px - *x; *x = px; }
                         Role::Handle => self.drag_to = Some(py as i32),
                         Role::Button(_) => {}
                     }
@@ -203,22 +245,21 @@ impl Touch {
         }
     }
 
-    pub fn take_frame(&mut self, w: i32, h: i32) -> Frame {
+    pub fn take_frame(&mut self, w: i32, h: i32, tics: i32) -> Frame {
         let (_, _, uw, uh) = usable(w as f32, h as f32, self.safe);
-        let reach = unit(uw, uh) * 0.2;
-        let mut fr = Frame { look_dx: std::mem::take(&mut self.look_dx), weapon_next: std::mem::take(&mut self.weapon_next),
+        let (u, reach) = (unit(uw, uh), unit(uw, uh) * 0.2);
+        let drag = std::mem::take(&mut self.look_dx) / u;
+        let look = drag * look_gain(drag.abs() / tics.max(1) as f32);
+        let mut fr = Frame { look, weapon_next: std::mem::take(&mut self.weapon_next),
             menu: std::mem::take(&mut self.menu), keys: std::mem::take(&mut self.keys), ..Default::default() };
         for f in &self.fingers {
             match f.role {
                 Role::Stick { ox, oy, x, y } => {
-                    let (dx, dy) = ((x - ox) / reach, (y - oy) / reach);
-                    let mag = (dx * dx + dy * dy).sqrt();
-                    let k = if mag > 1.0 { 1.0 / mag } else { 1.0 };
-                    let dz = |v: f32| if v.abs() < 0.12 { 0.0 } else { v };
-                    fr.side += dz(dx * k);
-                    fr.forward -= dz(dy * k);
+                    let (sx, sy) = stick_axes((x - ox) / reach, (y - oy) / reach);
+                    fr.side += sx;
+                    fr.forward -= sy;
                 }
-                Role::Button(Btn::Fire) => fr.fire = true,
+                Role::Fire { .. } => fr.fire = true,
                 Role::Button(Btn::Use) => fr.use_ = true,
                 _ => {}
             }
@@ -231,7 +272,7 @@ impl Touch {
     /// Draws the controls over the finished frame.
     pub fn draw(&mut self, out: &mut [u32], w: i32, h: i32, in_menu: bool) {
         let (wf, hf) = (w as f32, h as f32);
-        let held = |fs: &[Finger], b: Btn| fs.iter().any(|f| matches!(f.role, Role::Button(x) if x == b));
+        let held = |fs: &[Finger], b: Btn| fs.iter().any(|f| matches!(f.role, Role::Button(x) if x == b) || (b == Btn::Fire && matches!(f.role, Role::Fire { .. })));
         for (b, c) in buttons(wf, hf, in_menu, self.safe, self.pic_bottom) {
             let down = held(&self.fingers, b);
             // a held button shrinks a little
@@ -436,4 +477,46 @@ fn render_sprite(kind: Kind, r: i32, down: bool) -> Sprite {
         }
     }
     Sprite { size, px }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stick_has_smooth_dead_zone() {
+        assert_eq!(stick_axes(0.1, 0.0), (0.0, 0.0));
+        let (x, _) = stick_axes(0.2, 0.0);
+        assert!(x > 0.0 && x < 0.15, "starts gently, got {}", x);
+        let (x, y) = stick_axes(0.0, 0.5);
+        assert!(x == 0.0 && (y - 0.216).abs() < 0.01, "half way to the ring is a slow walk, got {}", y);
+        let (_, y) = stick_axes(0.0, 1.0);
+        assert!((y - 0.5).abs() < 1e-4, "the ring edge is exactly walking speed, got {}", y);
+        let (_, y) = stick_axes(0.0, 1.15);
+        assert!(y > 0.5 && y < 1.0, "past the ring speeds up, got {}", y);
+        let (x, y) = stick_axes(2.0, 2.0);
+        assert!((x.hypot(y) - 1.0).abs() < 1e-4, "saturates at running speed");
+        let (x, y) = stick_axes(0.6, 0.6);
+        assert!((x - y).abs() < 1e-6, "diagonals keep their direction");
+    }
+
+    #[test]
+    fn look_accelerates_with_flick_speed() {
+        assert_eq!(look_gain(0.0), 1.0);
+        assert!(look_gain(0.01) > 1.0 && look_gain(0.01) < look_gain(0.02));
+        assert!((look_gain(1.0) - 2.6).abs() < 1e-5);
+    }
+
+    #[test]
+    fn stick_anchor_follows_a_drifting_thumb() {
+        assert_eq!(follow((0.0, 0.0), (30.0, 0.0), 50.0), (0.0, 0.0));
+        let (ax, ay) = follow((0.0, 0.0), (80.0, 0.0), 50.0);
+        assert!((ax - 30.0).abs() < 1e-4 && ay == 0.0);
+    }
+
+    #[test]
+    fn buttons_accept_slightly_off_centre_taps() {
+        let c = Circle { x: 100.0, y: 100.0, r: 50.0 };
+        assert!(hit(c, 100.0, 155.0) && !hit(c, 100.0, 165.0));
+    }
 }

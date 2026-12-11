@@ -1,0 +1,7 @@
+# Infinite: every new game builds a brand-new episode of ten floors (eight levels, a boss floor and a secret floor)
+# from a random seed. Rooms, doors, keys, secrets, treasure and enemies are all generated.
+title = "Infinite"
+description = "Every new game generates a whole new episode: ten floors with a boss at the end. Find the gold key, reach the elevator."
+
+infinite = true
+infinite_seed = 0   # 0 = a new episode every new game; any other number replays that episode

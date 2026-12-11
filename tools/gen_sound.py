@@ -3,14 +3,16 @@
 import re, sys
 SRC, OUT = sys.argv[1], sys.argv[2]
 
-def strip_spear(text):
+def strip_spear(text, upload=False):
     out, stack = [], []
     for line in text.split('\n'):
         m = re.match(r'\s*#\s*(ifdef|ifndef|if|else|endif)\b\s*(\S*)', line)
         if m:
             d, arg = m.groups()
             if d in ('ifdef', 'ifndef', 'if'):
-                if arg in ('SPEAR', 'SPEARDEMO', 'JAPAN', 'UPLOAD', 'BETA', 'SPANISH', 'JAPDEMO'):
+                if arg == 'UPLOAD':
+                    val = upload if d != 'ifndef' else not upload
+                elif arg in ('SPEAR', 'SPEARDEMO', 'JAPAN', 'BETA', 'SPANISH', 'JAPDEMO'):
                     val = (d == 'ifndef')
                 else:
                     val = True
@@ -26,10 +28,12 @@ mus = re.search(r'typedef enum \{([^}]*)\} musicnames', aud).group(1)
 snames = [x.strip() for x in snd.split(',') if x.strip() and x.strip() != 'LASTSOUND']
 mnames = [x.strip() for x in mus.split(',') if x.strip() and x.strip() != 'LASTMUSIC']
 
-wm = strip_spear(open(SRC + '/WL_MAIN.C', errors='replace').read())
-wm = re.sub(r'//.*', '', wm)
-body = re.search(r'wolfdigimap\[\]\s*=\s*\{(.*?)LASTSOUND', wm, re.S).group(1)
-pairs = re.findall(r'(\w+)\s*,\s*(\d+)\s*,', body)
+def digimap(upload):
+    wm = strip_spear(open(SRC + '/WL_MAIN.C', errors='replace').read(), upload)
+    wm = re.sub(r'//.*', '', wm)
+    body = re.search(r'wolfdigimap\[\]\s*=\s*\{(.*?)LASTSOUND', wm, re.S).group(1)
+    return re.findall(r'(\w+)\s*,\s*(\d+)\s*,', body)
+pairs, upload_pairs = digimap(False), digimap(True)
 
 gm = re.sub(r'//.*', '', open(SRC + '/WL_GAME.C', errors='replace').read())
 def table(name):
@@ -46,6 +50,9 @@ o.append('}\n')
 o.append('pub const NUMSOUNDS: usize = %d;\n' % len(snames))
 o.append('/// (sound number, digitized sound index)\npub static DIGIMAP: [(usize, usize); %d] = [\n' % len(pairs))
 o += [f'    (snd::{n}, {v}),\n' for n, v in pairs]
+o.append('];\n')
+o.append('/// The shareware (UPLOAD) build digitizes only these; every other effect is AdLib there.\npub static UPLOAD_DIGIMAP: [(usize, usize); %d] = [\n' % len(upload_pairs))
+o += [f'    (snd::{n}, {v}),\n' for n, v in upload_pairs]
 o.append('];\n')
 o.append('pub static LEFTTABLE: [u8; 450] = [' + ','.join(map(str, left)) + '];\n')
 o.append('pub static RIGHTTABLE: [u8; 450] = [' + ','.join(map(str, right)) + '];\n')

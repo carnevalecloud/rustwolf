@@ -177,7 +177,7 @@ impl Level {
             old_score: 0,
             face_frame: 0,
             face_count: 0,
-            stats: Stats { health: 100, ammo: 8, score: 0, lives: 3, keys: 0, weapon: 1, best_weapon: 1, treasure_count: 0, treasure_total: 0, secret_count: 0, kill_count: 0, kill_total: 0, secret_total: 0 },
+            stats: Stats { health: 100, ammo: crate::modcfg::get().start_ammo, score: 0, lives: crate::modcfg::get().lives, keys: 0, weapon: 1, best_weapon: 1, treasure_count: 0, treasure_total: 0, secret_count: 0, kill_count: 0, kill_total: 0, secret_total: 0 },
             pwall: PushWall { state: 0, pos: 0, x: 0, y: 0, dir: 0 },
             tics: 1,
             use_held: false,
@@ -495,14 +495,15 @@ impl Level {
 
     // ------------------------------------------------------------------- items
 
-    fn heal(&mut self, n: i32) { self.stats.health = (self.stats.health + n).min(100); }
+    fn heal(&mut self, n: i32) { self.stats.health = (self.stats.health + crate::modcfg::scale(n, crate::modcfg::get().health_pickup_pct)).min(100); }
+    fn add_life(&mut self) { self.stats.lives = (self.stats.lives + 1).min(crate::modcfg::get().max_lives); }
     pub fn give_points_pub(&mut self, n: i32) { self.give_points(n); }
     fn give_points(&mut self, n: i32) {
         let old = self.stats.score;
         self.stats.score += n;
-        if old / 40000 != self.stats.score / 40000 { self.stats.lives = (self.stats.lives + 1).min(9); self.stats.health = 100; }
+        if old / 40000 != self.stats.score / 40000 { self.add_life(); self.stats.health = 100; }
     }
-    fn give_ammo(&mut self, n: i32) { self.stats.ammo = (self.stats.ammo + n).min(99); }
+    fn give_ammo(&mut self, n: i32) { self.stats.ammo = (self.stats.ammo + crate::modcfg::scale(n, crate::modcfg::get().ammo_pickup_pct)).min(99); }
     fn give_weapon(&mut self, w: u8) {
         self.give_ammo(6);
         if self.stats.best_weapon < w { self.stats.best_weapon = w; self.stats.weapon = w; }
@@ -525,7 +526,7 @@ impl Level {
             Clip2 => { if s.ammo == 99 { return false; } self.snd(snd::GETAMMOSND); self.give_ammo(4); }
             MachineGun => { self.snd(snd::GETMACHINESND); self.give_weapon(2) }
             ChainGun => { self.snd(snd::GETGATLINGSND); self.give_weapon(3) }
-            FullHeal => { self.snd(snd::BONUS1UPSND); self.heal(99); self.give_ammo(25); self.stats.lives = (self.stats.lives + 1).min(9); self.stats.treasure_count += 1; }
+            FullHeal => { self.snd(snd::BONUS1UPSND); self.heal(99); self.give_ammo(25); self.add_life(); self.stats.treasure_count += 1; }
             Food => { if s.health == 100 { return false; } self.snd(snd::HEALTH1SND); self.heal(10); }
             Alpo => { if s.health == 100 { return false; } self.snd(snd::HEALTH1SND); self.heal(4); }
             Gibs => { if s.health > 10 { return false; } self.snd(snd::SLURPIESND); self.heal(1); }

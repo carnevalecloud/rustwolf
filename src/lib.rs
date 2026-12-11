@@ -4,6 +4,9 @@ mod audio;
 mod input;
 mod light;
 mod menu;
+mod minimap;
+mod modcfg;
+mod procgen;
 mod platform;
 mod touch;
 mod save;
@@ -30,7 +33,7 @@ use std::time::Instant;
 
 pub fn find_data_dir() -> Option<PathBuf> {
     let mut cands: Vec<PathBuf> = Vec::new();
-    if let Some(a) = std::env::args().nth(1) { cands.push(a.into()); }
+    if let Some(a) = modcfg::positional(1) { cands.push(a.into()); }
     if let Ok(d) = std::env::var("WOLF3D_DATA") { cands.push(d.into()); }
     cands.push("data".into());
     cands.extend(platform::data_dirs());
@@ -63,7 +66,7 @@ fn respawn(maps: &assets::Maps, old: &game::Level, mapnum: usize) -> Result<(gam
     let game_over = lives < 0;
     let mapnum = if game_over { 0 } else { mapnum };
     let mut lv = game::Level::new(maps.load_map(mapnum).ok_or("no such map")?, mapnum)?;
-    lv.stats.lives = if game_over { 3 } else { lives };
+    lv.stats.lives = if game_over { modcfg::get().lives } else { lives };
     lv.stats.score = if game_over { 0 } else { old.old_score };
     lv.old_score = lv.stats.score;
     Ok((lv, mapnum))
@@ -77,18 +80,24 @@ pub fn run() -> Result<(), String> {
     platform::init_logging();
     platform::extract_bundled_data();
     let dir = find_data_dir().ok_or("Game data not found. Pass the directory containing VSWAP.* as argument or set WOLF3D_DATA")?;
+    modcfg::init(&dir)?;
     let ext = assets::detect_extension(&dir).unwrap();
     println!("Using data in {} (.{})", dir.display(), ext);
     let vswap = assets::Vswap::load(&dir)?;
     let maps = assets::Maps::load(&dir, &ext)?;
     let mut gfx = match gfx::Gfx::load(&dir, &ext) { Ok(g) => Some(g), Err(e) => { eprintln!("no status bar: {}", e); None } };
-    let mut mapnum: usize = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let mut mapnum: usize = modcfg::positional(2).and_then(|s| s.parse().ok()).unwrap_or(0);
     let load = |n: usize| -> Result<game::Level, String> {
         game::Level::new(maps.load_map(n).ok_or("no such map")?, n)
     };
     let mut level = load(mapnum)?;
     if std::env::var("WOLF_EXIT").is_ok() { level.exit = Some(game::Exit::Completed); level.time_count = 70 * 45; level.stats.kill_count = level.stats.kill_total; level.stats.treasure_count = 3; }
     println!("Map {}: {}", mapnum, level.map.name);
+    if std::env::var("WOLF_DEBUG").is_ok() {
+        let mut counts = std::collections::BTreeMap::new();
+        for a in level.actors.iter().filter(|a| a.flags & actors::FL_SHOOTABLE != 0) { *counts.entry(format!("{:?}", a.class)).or_insert(0) += 1; }
+        println!("Enemies: {:?}", counts);
+    }
 
     let mut palette = make_palette(0, 0);
     let (mut shift_red, mut shift_white) = (0, 0);
@@ -133,7 +142,7 @@ pub fn run() -> Result<(), String> {
     };
     let mut music_for: Option<(u32, usize)> = None;
     let force_menu = std::env::var("WOLF_KEYS").is_ok();
-    let skip_menu = !force_menu && std::env::var("WOLF_SHOT").is_ok() || std::env::var("WOLF_NOMENU").is_ok() || std::env::args().nth(2).is_some();
+    let skip_menu = !force_menu && std::env::var("WOLF_SHOT").is_ok() || std::env::var("WOLF_NOMENU").is_ok() || modcfg::positional(2).is_some();
     let mut menu: Option<menu::Menu> = if skip_menu || gfx.is_none() { None } else { Some(menu::Menu::new(false, true, true, save::slot_names(), vset, ctl)) };
     let mut in_game = skip_menu;
     let debug = std::env::var("WOLF_DEBUG").is_ok();
@@ -156,6 +165,7 @@ pub fn run() -> Result<(), String> {
     }
     let mut injected_at = u32::MAX;
     let mut renderer = render::Renderer::new(320, 160, true);
+    let mut minimap = minimap::Minimap::new();
 
     let start = Instant::now();
     let mut last_tick = 0i64;
@@ -192,6 +202,7 @@ pub fn run() -> Result<(), String> {
                 Event::KeyDown { scancode: Some(Scancode::Escape), .. } => {
                     if gfx.is_some() { menu = Some(menu::Menu::new(true, audio.as_ref().map_or(true, |a| a.sound_on), audio.as_ref().map_or(true, |a| a.music_on), save::slot_names(), vset, ctl)); } else { break 'main }
                 }
+                Event::KeyDown { scancode: Some(Scancode::Tab), repeat: false, .. } if modcfg::get().minimap => minimap.visible = !minimap.visible,
                 Event::KeyDown { scancode: Some(Scancode::RightBracket), .. } if debug => {
                     if let Ok(l) = load(mapnum + 1) { mapnum += 1; level = l; }
                 }
@@ -230,12 +241,15 @@ pub fn run() -> Result<(), String> {
                 },
                 A::NewGame(d) => {
                     game::DIFFICULTY.store(d as u32, std::sync::atomic::Ordering::Relaxed);
+                    if let Some(p) = modcfg::take_pending() { if let Err(e) = modcfg::activate(&p) { eprintln!("mod: {}", e); } }
+                    modcfg::reroll_seed();
                     mapnum = 0;
                     level = load(0)?;
                     inter = None; dead_tics = 0; in_game = true;
                     menu = None; music_for = None;
                 }
                 A::Fx(on) => { if let Some(a) = audio.as_mut() { a.sound_on = on; } }
+                A::Enhanced(on) => { if let Some(a) = audio.as_ref() { a.set_enhanced(on); } audio::save_enhanced(on); }
                 A::Music(on) => { if let Some(a) = audio.as_mut() { a.set_music(on); music_for = None; } }
                 A::View(s) => {
                     let full_changed = s.fullscreen != vset.fullscreen;
@@ -247,6 +261,21 @@ pub fn run() -> Result<(), String> {
                 A::ReadThis => {
                     if let Some(art) = gfx.as_ref().and_then(|g| g.chunk_data(g.chunk_id("T_HELPART"))).map(text::Article::new).filter(|a| a.num_pages() > 0) {
                         overlay = Some(Overlay { kind: OverlayKind::Text { art, page: 0, end: false }, tics: 0, post_game: false });
+                    }
+                }
+                A::ModChosen => {
+                    let pick = menu.as_mut().and_then(|m| m.mod_request.take());
+                    if let Some(pick) = pick {
+                        if menu.as_ref().map_or(false, |m| m.ingame) {
+                            // mid-game: remember the choice for the next New Game
+                            modcfg::set_pending(pick);
+                        } else { match modcfg::activate(&pick) {
+                            Ok(restart) => if let Some(mn) = menu.as_mut() {
+                                mn.set_slots(save::slot_names());
+                                if restart { mn.notice = Some("Restart the game to load this mod's replacement data files.".into()); }
+                            },
+                            Err(e) => { eprintln!("mod: {}", e); if let Some(mn) = menu.as_mut() { mn.notice = Some(e); } }
+                        } }
                     }
                 }
                 A::Scores => { overlay = Some(Overlay { kind: OverlayKind::Scores { edit: None }, tics: 0, post_game: false }); }
@@ -262,7 +291,7 @@ pub fn run() -> Result<(), String> {
         let k = events.keyboard_state();
         use input::Act;
         let (tw, th) = canvas.output_size()?;
-        let tf = touch.take_frame(tw as i32, th as i32);
+        let tf = touch.take_frame(tw as i32, th as i32, tics);
         if menu.is_some() || overlay.is_some() { pressed.extend(tf.keys.iter().copied()); }
         if tf.menu && playing && gfx.is_some() {
             menu = Some(menu::Menu::new(true, audio.as_ref().map_or(true, |a| a.sound_on), audio.as_ref().map_or(true, |a| a.music_on), save::slot_names(), vset, ctl));
@@ -279,9 +308,10 @@ pub fn run() -> Result<(), String> {
         if ctl.down(&k, Act::StrafeLeft) { side -= mv; }
         if want_rel { turn += mouse_dx * 10 / (13 - ctl.sensitivity); }
         if playing {
-            cy -= (tf.forward * mv as f32) as i32;
-            side += (tf.side * mv as f32) as i32;
-            turn += (tf.look_dx * 1.6 * (ctl.sensitivity as f32 + 3.0) / 8.0) as i32;
+            // analog stick: up to the ring walks (35/tic), pushing past it runs (70/tic)
+            cy -= (tf.forward * 70.0 * tics as f32) as i32;
+            side += (tf.side * 70.0 * tics as f32) as i32;
+            turn += (tf.look * 1700.0 * (ctl.sensitivity as f32 + 3.0) / 8.0) as i32;
         }
         mouse_dx = 0;
         if let Some(ov) = overlay.as_mut() {
@@ -478,6 +508,10 @@ pub fn run() -> Result<(), String> {
             renderer.resize(lay.render_w, lay.render_h, lay.classic);
             renderer.light_mode = vset.lighting;
             renderer.draw_frame(&mut level, &vswap, &palette);
+            if modcfg::get().minimap {
+                minimap.update(&level);
+                if minimap.visible { minimap.draw(&mut renderer.screen, renderer.vw, renderer.vh, &level); }
+            }
         }
         if let Some(g) = gfx.as_mut() {
             if let Some(it) = inter.as_ref() { it.draw(&mut ui, g); }

@@ -8,16 +8,7 @@ pub const PALETTE_6BIT: &[u8; 768] = include_bytes!("gamepal.bin");
 fn rd16(b: &[u8], o: usize) -> u16 { u16::from_le_bytes([b[o], b[o + 1]]) }
 fn rd32(b: &[u8], o: usize) -> u32 { u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]) }
 
-/// Finds `NAME.<ext>` case-insensitively in `dir`.
-fn find_file(dir: &Path, stem: &str) -> Option<PathBuf> {
-    for e in fs::read_dir(dir).ok()?.flatten() {
-        let n = e.file_name().to_string_lossy().to_uppercase();
-        if n.starts_with(&format!("{}.", stem)) {
-            return Some(e.path());
-        }
-    }
-    None
-}
+fn find_file(dir: &Path, stem: &str) -> Option<PathBuf> { crate::modcfg::find_data_file(dir, stem) }
 
 pub fn detect_extension(dir: &Path) -> Option<String> {
     let p = find_file(dir, "VSWAP")?;
@@ -129,6 +120,9 @@ impl Maps {
     pub fn count(&self) -> usize { self.offsets.iter().filter(|&&o| o > 0).count() }
 
     pub fn load_map(&self, n: usize) -> Option<MapData> {
+        if crate::modcfg::get().infinite {
+            return crate::procgen::generate(crate::modcfg::randomizer_seed(), n);
+        }
         let pos = *self.offsets.get(n)?;
         if pos <= 0 { return None; }
         let h = &self.data[pos as usize..];

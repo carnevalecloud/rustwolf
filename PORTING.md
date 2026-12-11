@@ -32,6 +32,38 @@ Debug/test hooks (env): `WOLF_DEBUG` (enables `[` `]` map skipping and a stats t
 | Control menu: rebindable keys (2 slots/action), mouse turning + sensitivity, controls.txt | input.rs, menu.rs | done |
 | Lighting (not in the original): 32-bit view, distance fog, lamp light map, dynamic flashes; modes Original/Fog/Full | light.rs, render.rs | done |
 
+## Mods
+
+**Mods screen:** title menu or in-game menu -> Mods (a choice made during a game is remembered and applied when you start the next New Game). Enter switches a mod on or off and
+several can be on at once (percentages multiply, lives/starting ammo take the lowest value, on/off options are on if any mod turns
+them on, other values: the last mod wins); "Original game" turns them all off. Saves are kept per combination. Lists the
+built-in mods (Hardcore, Minimap, Randomizer, Infinite; compiled into the program from `mods/*/mod.toml`, so they work on Android too)
+and any mod folders found on disk. The choice is remembered in `mod.txt` in the user folder. A folder with the same name as a
+built-in mod replaces it. Switching to a mod that ships replacement data files asks for a restart.
+
+`wolf3d --mod <name>[,<name>...] [data_dir]` (or `WOLF_MOD=<name>`; `--mod none` forces the original) overrides the saved choice and loads `mods/<name>/` (searched in `./mods`, `<data_dir>/mods`, `~/.local/share/wolf3d-rs/mods`).
+Without `--mod` nothing changes from the original. A mod folder can contain:
+- `mod.toml`, gameplay values (all optional, defaults are the original game): `title`, `enemy_health_pct`, `enemy_damage_pct`,
+  `health_pickup_pct`, `ammo_pickup_pct`, `lives`, `max_lives`, `start_ammo`, and the minimap options `minimap`, `minimap_tiles`,
+  `minimap_enemies`, `minimap_reveal_all` (`src/minimap.rs`; Tab toggles it; explored tiles reset when a saved game is loaded), and the enemy randomizer
+  options `randomizer`, `randomizer_seed` (0 = new shuffle each new game, printed at start), `randomizer_dogs`, `randomizer_mutants`,
+  and the Infinite mod's `infinite`, `infinite_seed` (`src/procgen.rs`: ten generated floors per new game: BSP rooms as areas, doors, gold/silver keys,
+  pushwall secrets, secret elevator on floor 1, Hans + victory room on floor 9, secret floor 10; deterministic in (seed, floor) through `Maps::load_map`, so
+  saves/respawn work; the seed is appended to save files).
+- Replacement data files (`VSWAP.*`, `GAMEMAPS.*`, `MAPHEAD.*`, `VGAGRAPH.*`, `VGAHEAD.*`, `VGADICT.*`, `AUDIOT.*`, `AUDIOHED.*`); a file
+  found in the mod folder is used instead of the base game's.
+
+Saves and high scores of a mod are kept in `~/.local/share/wolf3d-rs/mod-saves/<name>/`; settings and controls stay shared.
+Code: `src/modcfg.rs`. Examples: `mods/hardcore/` (tougher enemies, scarce pickups, one life), `mods/minimap/` (corner minimap of explored tiles), `mods/randomizer/` (random enemy types per tile), `mods/infinite/` (generated episodes).
+
+## Sound
+
+The mixer (`audio.rs`) always fades sounds in and out over about 1.5 ms, cross-fades song changes and soft-limits the output, which
+removes the clicks of the raw DOS-style mixer. Sound menu -> *Sound quality* (saved in `audio.txt`, or `WOLF_ENHANCED=1`):
+**Original** keeps the DOS behaviour of one digitized voice (a lower priority sound is dropped, an equal or higher one replaces the
+playing one), **Enhanced** mixes up to 8 sounds at once, never drops a sound for its priority and interpolates the 7 kHz samples.
+Android uses a larger audio buffer (2048 frames) against underruns.
+
 ## Android / mobile
 
 - The crate is a library (`src/lib.rs`, `run()`) plus a thin desktop `main.rs`; Android loads the library through SDL's Java
