@@ -1014,6 +1014,32 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn touch_assist_and_autofire_respect_bearing_and_walls() {
+        let mut p0=vec![1u16;64*64];
+        let mut p1=vec![0u16;64*64];
+        for y in 10..20 { for x in 10..20 { p0[y*64+x]=108; } }
+        p1[14*64+12]=20;
+        p1[14*64+16]=108;
+        let map=MapData {name:"aim test".into(),width:64,height:64,planes:[p0,p1,vec![0;64*64]]};
+        let mut lv=Level::new(map,0).unwrap();
+        lv.stats.weapon=1;
+        lv.player.angle=10;
+        lv.tics=4;
+        assert!(!lv.autofire_target());
+        lv.touch_aim_assist();
+        assert!(lv.player.angle<10 && lv.player.angle>0);
+        lv.player.angle=0;
+        assert!(lv.autofire_target());
+        lv.tilemap[14][14]=1;
+        assert!(!lv.autofire_target());
+        lv.tilemap[14][14]=0;
+        lv.player.angle=180;
+        assert!(!lv.autofire_target());
+        lv.touch_aim_assist();
+        assert_eq!(lv.player.angle,180);
+    }
+
+    #[test]
     fn guard_fights_back_and_dies() {
         // game data is not part of the repository: set WOLF3D_DATA to run these tests
         let Some(dir) = crate::find_data_dir() else { return };
