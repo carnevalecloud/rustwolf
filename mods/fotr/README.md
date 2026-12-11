@@ -8,7 +8,8 @@ An alternate-history Wolfenstein 3D campaign, using only the original game enemi
 
 - **E1M1 — Breakout:** Escape the cell block, find the keys and reach the elevator.
 - **E1M2 — Lockdown:** The alarm has spread to the detention administration wing. Pass through the security offices and find a route deeper into the fortress.
-- Future maps: The Barracks, Beneath the Castle, The Armory, Interrogation, The Inner Keep, Classified, The Commandant, Forgotten Depths (secret).
+- **E1M3 — The Barracks:** Explore interconnected sleeping quarters, storerooms and officers' offices; uncover a hidden cache and reach the elevator to the lower floors.
+- Future maps: Beneath the Castle, The Armory, Interrogation, The Inner Keep, Classified, The Commandant, Forgotten Depths (secret).
 
 ## Build and run
 
@@ -20,4 +21,4 @@ From the repository root, with Python 3 and NumPy installed:
 
 The builder writes MAPHEAD and GAMEMAPS overlays from your own game data; it does not distribute or alter the original files. Remove any old generated VSWAP or GAMEPAL overlays from a prior FOTR prototype. Use FOTR without Infinite or Randomizer to experience the intended campaign.
 
-This is a two-map development preview, not the finished six-episode campaign. Remaining maps in the original data are not replaced.
+This is a three-map development preview, not the finished six-episode campaign. Remaining maps in the original data are not replaced.
