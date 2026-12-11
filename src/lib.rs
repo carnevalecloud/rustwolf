@@ -88,7 +88,8 @@ fn fotr_article(level: &game::Level, mapnum: usize, ending: bool) -> Option<text
     let story = match (mapnum, level.map.name.as_str(), ending) {
         (0, "Breakout", false) => "^P\nFALL OF THE REICH\n\nEPISODE ONE\nESCAPE FROM EISENBURG\n\n1944. Captured behind enemy lines, you awaken in a prison cell. Intelligence reports point to a network of secret installations.\n\nFind a way out.\n\nENTER to begin.\n^E\n",
         (1, "Lockdown", false) => "^P\nLOCKDOWN\n\nThe alarm echoes through the castle. You have escaped the cells, but the detention offices stand between you and the inner fortress.\n\nFind the keys and reach the next elevator.\n\nENTER to continue.\n^E\n",
-        (1, "Lockdown", true) => "^P\nEND OF PREVIEW\n\nThe security wing is behind you. The trail leads deeper into Eisenburg, toward the records of a secret operation.\n\nThe story continues in the next chapter.\n\nENTER to finish.\n^E\n",
+        (2, "The Barracks", false) => "^P\nTHE BARRACKS\n\nThe security wing is behind you. Boots echo through the soldiers quarters. Somewhere beyond the command wing, an old passage descends beneath the castle.\n\nFind the keys and reach the lower floors.\n\nENTER to continue.\n^E\n",
+        (2, "The Barracks", true) => "^P\nEND OF PREVIEW\n\nThe barracks are behind you. A cold draft rises from the elevator shaft. The tunnels below Eisenburg may hold the first clues to the secret operation.\n\nThe story continues beneath the castle.\n\nENTER to finish.\n^E\n",
         _ => return None,
     };
     Some(text::Article::new(story.as_bytes().to_vec()))
