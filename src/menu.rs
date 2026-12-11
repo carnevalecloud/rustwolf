@@ -1,0 +1,346 @@
+//! Title screen and control-panel menus (port of the main parts of WL_MENU.C).
+use crate::gfx::Gfx;
+use crate::sounds::snd;
+use sdl2::keyboard::Scancode;
+
+const BORDCOLOR: u8 = 0x29;
+const BORD2COLOR: u8 = 0x23;
+const DEACTIVE: u8 = 0x2b;
+const BKGDCOLOR: u8 = 0x2d;
+const STRIPE: u8 = 0x2c;
+const TEXTCOLOR: u8 = 0x17;
+const HIGHLIGHT: u8 = 0x13;
+const READHCOLOR: u8 = 0x47;
+
+const MENU_X: i32 = 76;
+const MENU_Y: i32 = 55;
+const MENU_W: i32 = 178;
+const MENU_H: i32 = 13 * 10 + 6;
+const NM_X: i32 = 50;
+const NM_Y: i32 = 100;
+const NM_W: i32 = 225;
+const NM_H: i32 = 13 * 4 + 15;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Action { None, NewGame(usize), Resume, Quit, Music(bool), Fx(bool), Load(usize), Scores, ReadThis, View(crate::video::Settings), Controls(crate::input::Controls) }
+
+#[derive(Clone, Copy, PartialEq)]
+enum Page { Title, Main, Skill, Sound, ConfirmQuit, Load, Save, SaveName(usize), View, Controls }
+
+pub struct Menu {
+    page: Page,
+    cur: usize,
+    skill_cur: usize,
+    sound_cur: usize,
+    pub ingame: bool,
+    tics: i32,
+    pub sound_on: bool,
+    pub music_on: bool,
+    /// sound effects to play: (sound id)
+    pub sfx: Vec<usize>,
+    slots: Vec<Option<String>>,
+    pub settings: crate::video::Settings,
+    pub controls: crate::input::Controls,
+    ctl_cur: usize,
+    binding: bool,
+    view_cur: usize,
+    ls_cur: usize,
+    name: String,
+    /// set when the player confirmed a save: (slot, name)
+    pub save_request: Option<(usize, String)>,
+}
+
+const MAIN_ITEMS: [(&str, bool); 10] = [
+    ("New Game", true), ("Sound", true), ("Control", true), ("Load Game", true), ("Save Game", false),
+    ("Change View", true), ("Read This!", true), ("View Scores", true), ("Back to Demo", true), ("Quit", true),
+];
+const SKILLS: [&str; 4] = ["Can I play, Daddy?", "Don't hurt me.", "Bring 'em on!", "I am Death incarnate!"];
+
+fn bar(s: &mut [u8], x: i32, y: i32, w: i32, h: i32, c: u8) {
+    for yy in y.max(0)..(y + h).min(200) { for xx in x.max(0)..(x + w).min(320) { s[yy as usize * 320 + xx as usize] = c; } }
+}
+fn outline(s: &mut [u8], x: i32, y: i32, w: i32, h: i32, c1: u8, c2: u8) {
+    bar(s, x, y, w + 1, 1, c2); bar(s, x, y, 1, h + 1, c2);
+    bar(s, x, y + h, w + 1, 1, c1); bar(s, x + w, y, 1, h + 1, c1);
+}
+fn window(s: &mut [u8], x: i32, y: i32, w: i32, h: i32) { bar(s, x, y, w, h, BKGDCOLOR); outline(s, x, y, w, h, BORD2COLOR, DEACTIVE); }
+
+fn blit(s: &mut [u8], g: &mut Gfx, name: &str, x: i32, y: i32) {
+    let p = g.pic_named(name);
+    for row in 0..p.h as i32 {
+        for col in 0..p.w as i32 {
+            let (sx, sy) = (x + col, y + row);
+            if sx >= 0 && sy >= 0 && sx < 320 && sy < 200 { s[sy as usize * 320 + sx as usize] = p.data[row as usize * p.w + col as usize]; }
+        }
+    }
+}
+
+impl Menu {
+    pub fn new(ingame: bool, sound_on: bool, music_on: bool, slots: Vec<Option<String>>, settings: crate::video::Settings, controls: crate::input::Controls) -> Self {
+        Menu { slots, settings, controls, ctl_cur: 0, binding: false, view_cur: 0, ls_cur: 0, name: String::new(), save_request: None, page: if ingame { Page::Main } else { Page::Title }, cur: 0, skill_cur: 2, sound_cur: 0, ingame, tics: 0, sound_on, music_on, sfx: Vec::new() }
+    }
+
+    pub fn on_title(&self) -> bool { self.page == Page::Title }
+
+    fn items(&self) -> Vec<(String, bool)> {
+        MAIN_ITEMS.iter().enumerate().map(|(i, &(s, a))| {
+            let a = if i == 4 { self.ingame } else { a };
+            let s = if i == 8 && self.ingame { "Back to Game" } else { s };
+            (s.to_string(), a)
+        }).collect()
+    }
+
+    pub fn update(&mut self, tics: i32, keys: &[Scancode]) -> Action {
+        self.tics += tics;
+        for &k in keys {
+            let up = matches!(k, Scancode::Up | Scancode::W);
+            let down = matches!(k, Scancode::Down | Scancode::S);
+            let ok = matches!(k, Scancode::Return | Scancode::KpEnter | Scancode::Space);
+            let esc = k == Scancode::Escape;
+            match self.page {
+                Page::Title => { self.page = Page::Main; self.sfx.push(snd::SHOOTSND); }
+                Page::Main => {
+                    let items = self.items();
+                    let n = items.len();
+                    if up || down {
+                        loop { self.cur = if up { (self.cur + n - 1) % n } else { (self.cur + 1) % n }; if items[self.cur].1 { break; } }
+                        self.sfx.push(snd::MOVEGUN1SND);
+                    } else if esc {
+                        if self.ingame { return Action::Resume; }
+                    } else if ok {
+                        self.sfx.push(snd::SHOOTSND);
+                        match self.cur {
+                            0 => self.page = Page::Skill,
+                            1 => self.page = Page::Sound,
+                            2 => { self.page = Page::Controls; self.ctl_cur = 0; self.binding = false; }
+                            5 => { self.page = Page::View; self.view_cur = 0; }
+                            6 => return Action::ReadThis,
+                            7 => return Action::Scores,
+                            3 => { self.page = Page::Load; self.ls_cur = 0; }
+                            4 => { self.page = Page::Save; self.ls_cur = 0; }
+                            8 => if self.ingame { return Action::Resume } else { self.page = Page::Title },
+                            9 => self.page = Page::ConfirmQuit,
+                            _ => {}
+                        }
+                    }
+                }
+                Page::Skill => {
+                    if up { self.skill_cur = (self.skill_cur + 3) % 4; self.sfx.push(snd::MOVEGUN1SND); }
+                    else if down { self.skill_cur = (self.skill_cur + 1) % 4; self.sfx.push(snd::MOVEGUN1SND); }
+                    else if esc { self.page = Page::Main; }
+                    else if ok { self.sfx.push(snd::SHOOTSND); return Action::NewGame(self.skill_cur); }
+                }
+                Page::Sound => {
+                    if up || down { self.sound_cur ^= 1; self.sfx.push(snd::MOVEGUN1SND); }
+                    else if esc { self.page = Page::Main; }
+                    else if ok || matches!(k, Scancode::Left | Scancode::Right) {
+                        if self.sound_cur == 0 { self.sound_on = !self.sound_on; self.sfx.push(snd::SHOOTSND); return Action::Fx(self.sound_on); }
+                        else { self.music_on = !self.music_on; return Action::Music(self.music_on); }
+                    }
+                }
+                Page::Controls => {
+                    const ROWS: usize = 14;
+                    if self.binding {
+                        self.binding = false;
+                        if !esc {
+                            self.controls.bind(crate::input::ACTS[self.ctl_cur].0, k);
+                            self.sfx.push(snd::SHOOTSND);
+                            return Action::Controls(self.controls);
+                        }
+                    } else {
+                        let left = matches!(k, Scancode::Left | Scancode::A);
+                        let right = matches!(k, Scancode::Right | Scancode::D);
+                        if up { self.ctl_cur = (self.ctl_cur + ROWS - 1) % ROWS; self.sfx.push(snd::MOVEGUN1SND); }
+                        else if down { self.ctl_cur = (self.ctl_cur + 1) % ROWS; self.sfx.push(snd::MOVEGUN1SND); }
+                        else if esc { self.page = Page::Main; }
+                        else if ok || left || right {
+                            let dir = if left { -1 } else { 1 };
+                            match self.ctl_cur {
+                                0..=9 => if ok { self.binding = true; self.sfx.push(snd::SHOOTSND); },
+                                10 => { self.controls.mouse = !self.controls.mouse; self.sfx.push(snd::MOVEGUN1SND); return Action::Controls(self.controls); }
+                                11 => { self.controls.sensitivity = (self.controls.sensitivity + dir).clamp(0, 12); self.sfx.push(snd::MOVEGUN1SND); return Action::Controls(self.controls); }
+                                12 => if ok { self.controls = crate::input::Controls::default(); self.sfx.push(snd::SHOOTSND); return Action::Controls(self.controls); },
+                                _ => if ok { self.controls = crate::input::Controls::wasd(); self.sfx.push(snd::SHOOTSND); return Action::Controls(self.controls); },
+                            }
+                        }
+                    }
+                }
+                Page::View => {
+                    let left = matches!(k, Scancode::Left | Scancode::A);
+                    let right = matches!(k, Scancode::Right | Scancode::D);
+                    if up { self.view_cur = (self.view_cur + 5) % 6; self.sfx.push(snd::MOVEGUN1SND); }
+                    else if down { self.view_cur = (self.view_cur + 1) % 6; self.sfx.push(snd::MOVEGUN1SND); }
+                    else if esc { self.page = Page::Main; }
+                    else if left || right || ok {
+                        let dir = if left { -1 } else { 1 };
+                        let s = &mut self.settings;
+                        match self.view_cur {
+                            0 => s.view_size = (s.view_size + dir).clamp(crate::video::MIN_SIZE, crate::video::MAX_SIZE),
+                            1 => s.pixel_size = (s.pixel_size + dir).rem_euclid(7),
+                            2 => s.widescreen = !s.widescreen,
+                            3 => s.fullscreen = !s.fullscreen,
+                            5 => s.portrait_fill = !s.portrait_fill,
+                            _ => s.lighting = (s.lighting as i32 + dir).rem_euclid(3) as u8,
+                        }
+                        self.sfx.push(snd::MOVEGUN1SND);
+                        return Action::View(*s);
+                    }
+                }
+                Page::Load | Page::Save => {
+                    if up { self.ls_cur = (self.ls_cur + 9) % 10; self.sfx.push(snd::MOVEGUN1SND); }
+                    else if down { self.ls_cur = (self.ls_cur + 1) % 10; self.sfx.push(snd::MOVEGUN1SND); }
+                    else if esc { self.page = Page::Main; }
+                    else if ok {
+                        if self.page == Page::Load {
+                            if self.slots[self.ls_cur].is_some() { self.sfx.push(snd::SHOOTSND); return Action::Load(self.ls_cur); }
+                            self.sfx.push(snd::NOWAYSND);
+                        } else {
+                            self.sfx.push(snd::SHOOTSND);
+                            self.name = self.slots[self.ls_cur].clone().unwrap_or_default();
+                            self.page = Page::SaveName(self.ls_cur);
+                        }
+                    }
+                }
+                Page::SaveName(slot) => {
+                    if esc { self.page = Page::Save; }
+                    else if matches!(k, Scancode::Return | Scancode::KpEnter) {
+                        let n = if self.name.trim().is_empty() { format!("Savegame {}", slot + 1) } else { self.name.clone() };
+                        self.save_request = Some((slot, n.clone()));
+                        self.slots[slot] = Some(n);
+                        self.page = Page::Main;
+                        return Action::Resume;
+                    }
+                    else if k == Scancode::Backspace { self.name.pop(); }
+                    else if self.name.len() < 28 {
+                        if let Some(c) = key_char(k) { self.name.push(c); }
+                    }
+                }
+                Page::ConfirmQuit => {
+                    if k == Scancode::Y { return Action::Quit; }
+                    if k == Scancode::N || esc { self.page = Page::Main; }
+                }
+            }
+        }
+        Action::None
+    }
+
+    fn print_items(&self, s: &mut [u8], g: &mut Gfx, x: i32, y: i32, items: &[(String, bool)], cur: usize) {
+        let f = g.font(1);
+        for (i, (text, active)) in items.iter().enumerate() {
+            let color = if !*active { DEACTIVE } else if i == cur { HIGHLIGHT } else { TEXTCOLOR };
+            f.draw(s, x, y + i as i32 * 13, text, color);
+        }
+        let name = if (self.tics / 8) % 2 == 0 { "C_CURSOR1PIC" } else { "C_CURSOR2PIC" };
+        blit(s, g, name, x - 24, y + cur as i32 * 13 - 2);
+    }
+
+    pub fn draw(&self, s: &mut [u8], g: &mut Gfx) {
+        if self.page == Page::Title { blit(s, g, "TITLEPIC", 0, 0); return; }
+        bar(s, 0, 0, 320, 200, BORDCOLOR);
+        blit(s, g, "C_MOUSELBACKPIC", 112, 184);
+        bar(s, 0, 10, 320, 24, 0);
+        bar(s, 0, 10 + 22, 320, 1, STRIPE);
+        let f = g.font(1);
+        match self.page {
+            Page::Main | Page::ConfirmQuit => {
+                blit(s, g, "C_OPTIONSPIC", 84, 0);
+                window(s, MENU_X - 8, MENU_Y - 3, MENU_W, MENU_H);
+                self.print_items(s, g, MENU_X + 24, MENU_Y, &self.items(), self.cur);
+                if self.page == Page::ConfirmQuit {
+                    window(s, 60, 80, 200, 40);
+                    f.draw(s, 76, 88, "Are you sure you want", TEXTCOLOR);
+                    f.draw(s, 76, 101, "to quit? (Y/N)", TEXTCOLOR);
+                }
+            }
+            Page::Skill => {
+                f.draw(s, NM_X + 20, NM_Y - 32, "How tough are you?", READHCOLOR);
+                window(s, NM_X - 5, NM_Y - 10, NM_W, NM_H);
+                let items: Vec<_> = SKILLS.iter().map(|t| (t.to_string(), true)).collect();
+                self.print_items(s, g, NM_X + 24, NM_Y + 7, &items, self.skill_cur);
+                let name = ["C_BABYMODEPIC", "C_EASYPIC", "C_NORMALPIC", "C_HARDPIC"][self.skill_cur];
+                blit(s, g, name, NM_X + 185, NM_Y + 7);
+            }
+            Page::Sound => {
+                f.draw(s, 100, 40, "Sound Options", READHCOLOR);
+                window(s, 48, 60, 250, 4 * 13 - 7);
+                let items = vec![
+                    (format!("Sound Effects: {}", if self.sound_on { "On" } else { "Off" }), true),
+                    (format!("Music: {}", if self.music_on { "On" } else { "Off" }), true),
+                ];
+                self.print_items(s, g, 48 + 36, 66, &items, self.sound_cur);
+            }
+            Page::Load | Page::Save | Page::SaveName(_) => {
+                let saving = self.page != Page::Load;
+                blit(s, g, if saving { "C_SAVEGAMEPIC" } else { "C_LOADGAMEPIC" }, 60, 0);
+                window(s, 75, 50, 175, 140);
+                for i in 0..10 {
+                    let editing = matches!(self.page, Page::SaveName(sl) if sl == i);
+                    let text = if editing { format!("{}_", self.name) } else { self.slots[i].clone().unwrap_or_else(|| "      - empty -".into()) };
+                    let color = if i == self.ls_cur { HIGHLIGHT } else if self.slots[i].is_some() { TEXTCOLOR } else { DEACTIVE };
+                    f.draw(s, 85, 55 + i as i32 * 13, &text, color);
+                }
+                let name = if (self.tics / 8) % 2 == 0 { "C_CURSOR1PIC" } else { "C_CURSOR2PIC" };
+                blit(s, g, name, 61, 55 + self.ls_cur as i32 * 13 - 2);
+            }
+            Page::Controls => {
+                let small = g.font(0);
+                f.draw(s, 100, 34, "Controls", READHCOLOR);
+                window(s, 30, 48, 260, 14 * 9 + 8);
+                let c = &self.controls;
+                for (i, a) in crate::input::ACTS.iter().enumerate() {
+                    let y = 52 + i as i32 * 9;
+                    let sel = i == self.ctl_cur;
+                    let col = if sel { HIGHLIGHT } else { TEXTCOLOR };
+                    small.draw(s, 52, y, a.2, col);
+                    let v = if sel && self.binding { "press a key...".to_string() } else { c.label(i) };
+                    small.draw(s, 180, y, &v, if sel && self.binding { READHCOLOR } else { col });
+                }
+                let rows = [
+                    format!("Mouse turning: {}", if c.mouse { "On" } else { "Off" }),
+                    format!("Mouse sensitivity: {}", c.sensitivity),
+                    "Reset to original keys".to_string(),
+                    "Use WASD preset".to_string(),
+                ];
+                for (j, t) in rows.iter().enumerate() {
+                    let i = 10 + j;
+                    small.draw(s, 52, 52 + i as i32 * 9, t, if i == self.ctl_cur { HIGHLIGHT } else { TEXTCOLOR });
+                }
+                let name = if (self.tics / 8) % 2 == 0 { "C_CURSOR1PIC" } else { "C_CURSOR2PIC" };
+                blit(s, g, name, 6, 52 + self.ctl_cur as i32 * 9 - 4);
+            }
+            Page::View => {
+                f.draw(s, 90, 40, "Change View", READHCOLOR);
+                window(s, 40, 55, 240, 6 * 13 + 10);
+                let st = &self.settings;
+                let px = match st.pixel_size { 0 => "Classic 320x200".to_string(), 1 => "Native".to_string(), n => format!("{}x chunky", n) };
+                let items = vec![
+                    ("Size".to_string(), true),
+                    (format!("Pixel size: {}", px), true),
+                    (format!("Screen: {}", if st.pixel_size == 0 { "4:3 (classic)" } else if st.widescreen { "Widescreen" } else { "4:3" }), true),
+                    (format!("Fullscreen: {}", if st.fullscreen { "Yes" } else { "No" }), true),
+                    (format!("Lighting: {}", ["Original", "Fog", "Full"][st.lighting as usize % 3]), true),
+                    (format!("Portrait: {}", if st.portrait_fill { "Fill height" } else if st.portrait_split > 0 { "Custom (drag)" } else { "4:3 (drag bar)" }), true),
+                ];
+                self.print_items(s, g, 76, 62, &items, self.view_cur);
+                // slider for the size
+                let (bx, by, bw) = (136, 64, 120);
+                bar(s, bx, by, bw, 8, 0);
+                let filled = bw * (st.settings_size() - crate::video::MIN_SIZE) / (crate::video::MAX_SIZE - crate::video::MIN_SIZE);
+                bar(s, bx, by, filled.max(2), 8, TEXTCOLOR);
+                outline(s, bx - 1, by - 1, bw + 1, 9, BORD2COLOR, DEACTIVE);
+                f.draw(s, 76, 152, "Left/Right changes", TEXTCOLOR);
+            }
+            Page::Title => {}
+        }
+    }
+}
+
+pub fn key_char(k: Scancode) -> Option<char> {
+    let n = k.name();
+    if n.len() == 1 {
+        let c = n.chars().next().unwrap();
+        if c.is_ascii_alphanumeric() { return Some(c); }
+    }
+    if k == Scancode::Space { return Some(' '); }
+    None
+}

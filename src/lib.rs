@@ -1,0 +1,535 @@
+mod actors;
+mod assets;
+mod audio;
+mod input;
+mod light;
+mod menu;
+mod platform;
+mod touch;
+mod save;
+mod text;
+mod video;
+mod scores;
+mod opl;
+mod sounds;
+mod rndtable;
+mod states;
+mod fixed;
+mod game;
+mod gfx;
+mod gfxids;
+mod hud;
+mod inter;
+mod render;
+
+use sdl2::event::Event;
+use sdl2::keyboard::Scancode;
+use sdl2::pixels::PixelFormatEnum;
+use std::path::PathBuf;
+use std::time::Instant;
+
+pub fn find_data_dir() -> Option<PathBuf> {
+    let mut cands: Vec<PathBuf> = Vec::new();
+    if let Some(a) = std::env::args().nth(1) { cands.push(a.into()); }
+    if let Ok(d) = std::env::var("WOLF3D_DATA") { cands.push(d.into()); }
+    cands.push("data".into());
+    cands.extend(platform::data_dirs());
+    cands.into_iter().find(|p| assets::detect_extension(p).is_some())
+}
+
+/// Palette with the original red (damage) / white (pickup) shifts applied.
+fn make_palette(red: i32, white: i32) -> [u32; 256] {
+    let p = assets::PALETTE_6BIT;
+    let mut out = [0u32; 256];
+    for i in 0..256 {
+        let mut c = [p[i * 3] as i32, p[i * 3 + 1] as i32, p[i * 3 + 2] as i32];
+        if red > 0 {
+            let target = [64, 0, 0];
+            for j in 0..3 { c[j] += (target[j] - c[j]) * red / 8; }
+        } else if white > 0 {
+            let target = [64, 62, 0];
+            for j in 0..3 { c[j] += (target[j] - c[j]) * white / 20; }
+        }
+        let e = |v: i32| ((v.clamp(0, 63) as u32 * 255 + 31) / 63) as u32;
+        out[i] = 0xff00_0000 | e(c[0]) << 16 | e(c[1]) << 8 | e(c[2]);
+    }
+    out
+}
+
+/// Restart after dying: same map, original post-death inventory, score back to the level start.
+/// Returns the new level and its map number (game over restarts from the first map).
+fn respawn(maps: &assets::Maps, old: &game::Level, mapnum: usize) -> Result<(game::Level, usize), String> {
+    let lives = old.stats.lives - 1;
+    let game_over = lives < 0;
+    let mapnum = if game_over { 0 } else { mapnum };
+    let mut lv = game::Level::new(maps.load_map(mapnum).ok_or("no such map")?, mapnum)?;
+    lv.stats.lives = if game_over { 3 } else { lives };
+    lv.stats.score = if game_over { 0 } else { old.old_score };
+    lv.old_score = lv.stats.score;
+    Ok((lv, mapnum))
+}
+
+enum OverlayKind { Victory, Scores { edit: Option<(usize, String)> }, Text { art: text::Article, page: usize, end: bool } }
+/// Full-screen screens shown over the game: the victory screen and the high-score table.
+struct Overlay { kind: OverlayKind, tics: i32, post_game: bool }
+
+pub fn run() -> Result<(), String> {
+    platform::init_logging();
+    platform::extract_bundled_data();
+    let dir = find_data_dir().ok_or("Game data not found. Pass the directory containing VSWAP.* as argument or set WOLF3D_DATA")?;
+    let ext = assets::detect_extension(&dir).unwrap();
+    println!("Using data in {} (.{})", dir.display(), ext);
+    let vswap = assets::Vswap::load(&dir)?;
+    let maps = assets::Maps::load(&dir, &ext)?;
+    let mut gfx = match gfx::Gfx::load(&dir, &ext) { Ok(g) => Some(g), Err(e) => { eprintln!("no status bar: {}", e); None } };
+    let mut mapnum: usize = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let load = |n: usize| -> Result<game::Level, String> {
+        game::Level::new(maps.load_map(n).ok_or("no such map")?, n)
+    };
+    let mut level = load(mapnum)?;
+    if std::env::var("WOLF_EXIT").is_ok() { level.exit = Some(game::Exit::Completed); level.time_count = 70 * 45; level.stats.kill_count = level.stats.kill_total; level.stats.treasure_count = 3; }
+    println!("Map {}: {}", mapnum, level.map.name);
+
+    let mut palette = make_palette(0, 0);
+    let (mut shift_red, mut shift_white) = (0, 0);
+    let mut dead_tics = 0;
+    let mut inter: Option<inter::Inter> = None;
+
+    #[cfg(target_os = "android")]
+    {
+        // we handle touch ourselves; don't let SDL fake mouse events from fingers
+        sdl2::hint::set("SDL_TOUCH_MOUSE_EVENTS", "0");
+        sdl2::hint::set("SDL_ORIENTATIONS", "LandscapeLeft LandscapeRight Portrait PortraitUpsideDown");
+    }
+    let sdl = sdl2::init()?;
+    let video = sdl.video()?;
+    let mut ctl = input::Controls::load();
+    let mut mouse_dx = 0i32;
+    let mut touch = touch::Touch::new(platform::MOBILE || std::env::var("WOLF_TOUCH").is_ok());
+    let mut rel_mouse = false;
+    let mut vset = video::Settings::load();
+    if let Some(n) = std::env::var("WOLF_VIEWSIZE").ok().and_then(|s| s.parse().ok()) { vset.view_size = n; }
+    if let Some(n) = std::env::var("WOLF_PIXEL").ok().and_then(|s| s.parse().ok()) { vset.pixel_size = n; }
+    if let Some(n) = std::env::var("WOLF_LIGHT").ok().and_then(|s| s.parse().ok()) { vset.lighting = n; }
+    if std::env::var("WOLF_43").is_ok() { vset.widescreen = false; }
+    if std::env::var("WOLF_WIDE").is_ok() { vset.widescreen = true; }
+    let (win_w, win_h) = std::env::var("WOLF_RES").ok().and_then(|s| { let (a, b) = s.split_once('x')?; Some((a.parse().ok()?, b.parse().ok()?)) }).unwrap_or((960u32, 720u32));
+    let mut window = video.window("Wolfenstein 3D (Rust)", win_w, win_h).position_centered().resizable().build().map_err(|e| e.to_string())?;
+    if vset.fullscreen { let _ = window.set_fullscreen(sdl2::video::FullscreenType::Desktop); }
+    let mut canvas = window.into_canvas().present_vsync().build().map_err(|e| e.to_string())?;
+    let tc = canvas.texture_creator();
+    let mut tex_size = (0u32, 0u32);
+    let mut tex = tc.create_texture_streaming(PixelFormatEnum::ARGB8888, 1, 1).map_err(|e| e.to_string())?;
+    let mut ui = vec![0u8; render::SCREEN_W * render::SCREEN_H];
+    let mut out_buf: Vec<u32> = Vec::new();
+    let mut events = sdl.event_pump()?;
+    let mut audio = if std::env::var("WOLF_NOSOUND").is_ok() { None } else {
+        match audio::Audio::new(&sdl, &dir, &vswap) { Ok(a) => Some(a), Err(e) => { eprintln!("no audio: {}", e); None } }
+    };
+    // songs for episode one (WL_PLAY.C songs[])
+    let song_for = |n: usize| -> usize {
+        use sounds::mus::*;
+        [GETTHEM_MUS, SEARCHN_MUS, POW_MUS, SUSPENSE_MUS, GETTHEM_MUS, SEARCHN_MUS, POW_MUS, SUSPENSE_MUS, WARMARCH_MUS, CORNER_MUS][n % 10]
+    };
+    let mut music_for: Option<(u32, usize)> = None;
+    let force_menu = std::env::var("WOLF_KEYS").is_ok();
+    let skip_menu = !force_menu && std::env::var("WOLF_SHOT").is_ok() || std::env::var("WOLF_NOMENU").is_ok() || std::env::args().nth(2).is_some();
+    let mut menu: Option<menu::Menu> = if skip_menu || gfx.is_none() { None } else { Some(menu::Menu::new(false, true, true, save::slot_names(), vset, ctl)) };
+    let mut in_game = skip_menu;
+    let debug = std::env::var("WOLF_DEBUG").is_ok();
+    let mut pressed: Vec<Scancode> = Vec::new();
+    let mut overlay: Option<Overlay> = None;
+    let mut hs = scores::HighScores::load();
+    let mut ratios = [(0i32, 0i32, 0i32, 0i32); 8];
+    match std::env::var("WOLF_OVERLAY").as_deref() {
+        Ok("victory") => { ratios = [(200, 100, 50, 75); 8]; overlay = Some(Overlay { kind: OverlayKind::Victory, tics: 0, post_game: true }); }
+        Ok("help") | Ok("end") => {
+            let end = std::env::var("WOLF_OVERLAY").unwrap() == "end";
+            if let Some(g) = gfx.as_ref() {
+                let art = text::Article::new(g.chunk_data(g.chunk_id(if end { "T_ENDART1" } else { "T_HELPART" })).unwrap());
+                let page = std::env::var("WOLF_PAGE").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+                overlay = Some(Overlay { kind: OverlayKind::Text { art, page, end }, tics: 0, post_game: false });
+            }
+        }
+        Ok("scores") => { let r = hs.check(12345, 3); overlay = Some(Overlay { kind: OverlayKind::Scores { edit: r.map(|r| (r, "Bj".to_string())) }, tics: 0, post_game: false }); }
+        _ => {}
+    }
+    let mut injected_at = u32::MAX;
+    let mut renderer = render::Renderer::new(320, 160, true);
+
+    let start = Instant::now();
+    let mut last_tick = 0i64;
+    let mut frames = 0u32;
+    let mut work_total = std::time::Duration::ZERO;
+    // test hook: WOLF_KEYS="Return,Down" injects one key every 5 frames
+    let script: Vec<Scancode> = std::env::var("WOLF_KEYS").unwrap_or_default().split(',').filter_map(Scancode::from_name).collect();
+    let shot_frame: u32 = std::env::var("WOLF_SHOT_FRAME").ok().and_then(|s| s.parse().ok()).unwrap_or(3);
+    'main: loop {
+        let mut ack = false;
+        for e in events.poll_iter() {
+            if matches!(e, Event::KeyDown { .. } | Event::MouseButtonDown { .. } | Event::FingerDown { .. }) { ack = true; }
+            if matches!(e, Event::FingerDown { .. } | Event::FingerMotion { .. } | Event::FingerUp { .. }) {
+                let (tw, th) = canvas.output_size()?;
+                touch.event(&e, tw as i32, th as i32, menu.is_some() || overlay.is_some() || inter.is_some() || !in_game);
+            }
+            // Android's back button acts as Escape
+            let e = match e {
+                Event::KeyDown { timestamp, window_id, scancode: Some(Scancode::AcBack), keycode, keymod, repeat } =>
+                    Event::KeyDown { timestamp, window_id, scancode: Some(Scancode::Escape), keycode, keymod, repeat },
+                e => e,
+            };
+            match e {
+                Event::Quit { .. } => break 'main,
+                Event::MouseMotion { xrel, .. } => mouse_dx += xrel,
+                Event::KeyDown { scancode: Some(Scancode::F11), repeat: false, .. }
+                | Event::KeyDown { scancode: Some(Scancode::Return), keymod: sdl2::keyboard::Mod::LALTMOD, repeat: false, .. } => {
+                    vset.fullscreen = !vset.fullscreen;
+                    let _ = canvas.window_mut().set_fullscreen(if vset.fullscreen { sdl2::video::FullscreenType::Desktop } else { sdl2::video::FullscreenType::Off });
+                    vset.save();
+                    if let Some(mn) = menu.as_mut() { mn.settings = vset; }
+                }
+                Event::KeyDown { scancode: Some(sc), repeat: false, .. } if menu.is_some() || overlay.is_some() => pressed.push(sc),
+                Event::KeyDown { scancode: Some(Scancode::Escape), .. } => {
+                    if gfx.is_some() { menu = Some(menu::Menu::new(true, audio.as_ref().map_or(true, |a| a.sound_on), audio.as_ref().map_or(true, |a| a.music_on), save::slot_names(), vset, ctl)); } else { break 'main }
+                }
+                Event::KeyDown { scancode: Some(Scancode::RightBracket), .. } if debug => {
+                    if let Ok(l) = load(mapnum + 1) { mapnum += 1; level = l; }
+                }
+                Event::KeyDown { scancode: Some(Scancode::LeftBracket), .. } if debug && mapnum > 0 => {
+                    if let Ok(l) = load(mapnum - 1) { mapnum -= 1; level = l; }
+                }
+                _ => {}
+            }
+        }
+        if frames >= 2 && (frames - 2) % 5 == 0 && injected_at != frames {
+            injected_at = frames; if std::env::var("WOLF_DEBUG").is_ok() { eprintln!("inject frame {} idx {}", frames, (frames - 2) / 5); }
+            if let Some(&sc) = script.get(((frames - 2) / 5) as usize) { if sc == Scancode::Escape && menu.is_none() { menu = Some(menu::Menu::new(true, true, true, save::slot_names(), vset, ctl)); } else { pressed.push(sc); } } }
+        // 70 Hz tic counter
+        let now = (start.elapsed().as_micros() * 70 / 1_000_000) as i64;
+        let mut tics = (now - last_tick) as i32;
+        if tics < 1 { std::thread::sleep(std::time::Duration::from_millis(1)); continue; }
+        last_tick = now;
+        tics = tics.min(6);
+        level.tics = tics;
+
+        if let Some(mn) = menu.as_mut().filter(|_| overlay.is_none()) {
+            let act = mn.update(tics, &pressed);
+            pressed.clear();
+            use menu::Action as A;
+            match act {
+                A::Quit => break 'main,
+                A::Resume => {
+                    if let Some((slot, name)) = menu.as_mut().and_then(|m| m.save_request.take()) {
+                        if let Err(e) = save::write_slot(slot, &name, &level) { eprintln!("save failed: {}", e); }
+                    }
+                    menu = None; music_for = None;
+                }
+                A::Load(slot) => match save::read_slot(&maps, slot) {
+                    Ok(l) => { mapnum = l.mapnum; level = l; inter = None; dead_tics = 0; in_game = true; menu = None; music_for = None; }
+                    Err(e) => eprintln!("load failed: {}", e),
+                },
+                A::NewGame(d) => {
+                    game::DIFFICULTY.store(d as u32, std::sync::atomic::Ordering::Relaxed);
+                    mapnum = 0;
+                    level = load(0)?;
+                    inter = None; dead_tics = 0; in_game = true;
+                    menu = None; music_for = None;
+                }
+                A::Fx(on) => { if let Some(a) = audio.as_mut() { a.sound_on = on; } }
+                A::Music(on) => { if let Some(a) = audio.as_mut() { a.set_music(on); music_for = None; } }
+                A::View(s) => {
+                    let full_changed = s.fullscreen != vset.fullscreen;
+                    vset = s;
+                    if full_changed { let _ = canvas.window_mut().set_fullscreen(if vset.fullscreen { sdl2::video::FullscreenType::Desktop } else { sdl2::video::FullscreenType::Off }); }
+                    vset.save();
+                }
+                A::Controls(c) => { ctl = c; ctl.save(); }
+                A::ReadThis => {
+                    if let Some(art) = gfx.as_ref().and_then(|g| g.chunk_data(g.chunk_id("T_HELPART"))).map(text::Article::new).filter(|a| a.num_pages() > 0) {
+                        overlay = Some(Overlay { kind: OverlayKind::Text { art, page: 0, end: false }, tics: 0, post_game: false });
+                    }
+                }
+                A::Scores => { overlay = Some(Overlay { kind: OverlayKind::Scores { edit: None }, tics: 0, post_game: false }); }
+                _ => {}
+            }
+            if let (Some(a), Some(mn)) = (audio.as_ref(), menu.as_mut()) {
+                for s in mn.sfx.drain(..) { a.play(s, 0, 0); }
+            }
+        }
+        let playing = menu.is_none() && overlay.is_none() && inter.is_none() && !level.dead && level.exit.is_none();
+        let want_rel = ctl.mouse && playing;
+        if want_rel != rel_mouse { sdl.mouse().set_relative_mouse_mode(want_rel); rel_mouse = want_rel; mouse_dx = 0; }
+        let k = events.keyboard_state();
+        use input::Act;
+        let (tw, th) = canvas.output_size()?;
+        let tf = touch.take_frame(tw as i32, th as i32);
+        if menu.is_some() || overlay.is_some() { pressed.extend(tf.keys.iter().copied()); }
+        if tf.menu && playing && gfx.is_some() {
+            menu = Some(menu::Menu::new(true, audio.as_ref().map_or(true, |a| a.sound_on), audio.as_ref().map_or(true, |a| a.music_on), save::slot_names(), vset, ctl));
+        }
+        let run = ctl.down(&k, Act::Run);
+        let mv = if run { 70 } else { 35 } * tics;
+        let (mut turn, mut side, mut cy) = (0, 0, 0);
+        if ctl.down(&k, Act::Forward) { cy -= mv; }
+        if ctl.down(&k, Act::Back) { cy += mv; }
+        let modk = ctl.down(&k, Act::StrafeMod);
+        if ctl.down(&k, Act::TurnRight) { if modk { side += mv; } else { turn += mv; } }
+        if ctl.down(&k, Act::TurnLeft) { if modk { side -= mv; } else { turn -= mv; } }
+        if ctl.down(&k, Act::StrafeRight) { side += mv; }
+        if ctl.down(&k, Act::StrafeLeft) { side -= mv; }
+        if want_rel { turn += mouse_dx * 10 / (13 - ctl.sensitivity); }
+        if playing {
+            cy -= (tf.forward * mv as f32) as i32;
+            side += (tf.side * mv as f32) as i32;
+            turn += (tf.look_dx * 1.6 * (ctl.sensitivity as f32 + 3.0) / 8.0) as i32;
+        }
+        mouse_dx = 0;
+        if let Some(ov) = overlay.as_mut() {
+            ov.tics += tics;
+            let mut finish = false;
+            let mut to_scores: Option<Option<usize>> = None;
+            let mut to_text: Option<text::Article> = None;
+            match &mut ov.kind {
+                OverlayKind::Victory => {
+                    if !pressed.is_empty() && ov.tics > 70 {
+                        let story = gfx.as_ref().and_then(|g| g.chunk_data(g.chunk_id("T_ENDART1"))).map(text::Article::new).filter(|a| a.num_pages() > 0);
+                        match story {
+                            Some(art) => to_text = Some(art),
+                            None => to_scores = Some(hs.check(level.stats.score, mapnum as i32 + 1)),
+                        }
+                    }
+                }
+                OverlayKind::Text { art, page, end } => {
+                    for &k in &pressed {
+                        match k {
+                            Scancode::Up | Scancode::PageUp | Scancode::Left => { if *page > 0 { *page -= 1; } }
+                            Scancode::Return | Scancode::KpEnter | Scancode::Down | Scancode::PageDown | Scancode::Right => { if *page + 1 < art.num_pages() { *page += 1; } }
+                            Scancode::Escape => { if *end { to_scores = Some(hs.check(level.stats.score, mapnum as i32 + 1)); } else { finish = true; } }
+                            _ => {}
+                        }
+                    }
+                }
+                OverlayKind::Scores { edit } => {
+                    if let Some((row, name)) = edit {
+                        for &k in &pressed {
+                            if matches!(k, Scancode::Return | Scancode::KpEnter) {
+                                hs.list[*row].name = if name.trim().is_empty() { "?".into() } else { name.clone() };
+                                hs.save();
+                                *edit = None;
+                                ov.tics = 0;
+                                break;
+                            } else if k == Scancode::Backspace { name.pop(); }
+                            else if name.len() < 40 { if let Some(c) = menu::key_char(k) { name.push(c); } }
+                        }
+                    } else if (!pressed.is_empty() && ov.tics > 20) || (ov.post_game && ov.tics > 700) { finish = true; }
+                }
+            }
+            pressed.clear();
+            if let Some(art) = to_text {
+                overlay = Some(Overlay { kind: OverlayKind::Text { art, page: 0, end: true }, tics: 0, post_game: true });
+            } else if let Some(row) = to_scores {
+                overlay = Some(Overlay { kind: OverlayKind::Scores { edit: row.map(|r| (r, String::new())) }, tics: 0, post_game: true });
+                if row.is_none() { hs.save(); }
+            } else if finish {
+                let post = ov.post_game;
+                overlay = None;
+                music_for = None;
+                if post {
+                    menu = Some(menu::Menu::new(false, audio.as_ref().map_or(true, |a| a.sound_on), audio.as_ref().map_or(true, |a| a.music_on), save::slot_names(), vset, ctl));
+                    in_game = false;
+                }
+            }
+        } else if menu.is_some() {
+        } else if let Some(it) = inter.as_mut() {
+            it.update(tics, ack);
+            if it.finished {
+                let award = it.award;
+                if mapnum < 8 { ratios[mapnum] = it.ratios(); }
+                inter = None;
+                level.give_points_pub(award);
+                // next map: secret floor returns to the level after the one it was entered from
+                let next = if mapnum == 9 { 1 } else if level.exit == Some(game::Exit::Secret) { 9 } else { mapnum + 1 };
+                match maps.load_map(next) {
+                    Some(_) => {
+                        let mut nl = load(next)?;
+                        nl.carry_over(&level);
+                        level = nl;
+                        mapnum = next;
+                    }
+                    None => { let mut nl = load(0)?; nl.carry_over(&level); level = nl; mapnum = 0; }
+                }
+            }
+        } else if let Some(ex) = level.exit {
+            if ex == game::Exit::Victory && gfx.is_some() {
+                overlay = Some(Overlay { kind: OverlayKind::Victory, tics: 0, post_game: true });
+                level.exit = None;
+                level.dead = false;
+            } else if ex == game::Exit::Victory || gfx.is_none() {
+                let mut nl = load(0)?;
+                nl.carry_over(&level);
+                level = nl;
+                mapnum = 0;
+            } else {
+                inter = Some(inter::Inter::new(mapnum % 10, level.time_count,
+                    (level.stats.kill_count, level.stats.kill_total), (level.stats.secret_count, level.stats.secret_total),
+                    (level.stats.treasure_count, level.stats.treasure_total)));
+            }
+        } else if level.dead {
+            dead_tics += tics;
+            if dead_tics > 140 {
+                if level.stats.lives - 1 < 0 && gfx.is_some() {
+                    // game over: high score check, then back to the title menu
+                    let row = hs.check(level.stats.score, mapnum as i32 + 1);
+                    if row.is_none() { hs.save(); }
+                    overlay = Some(Overlay { kind: OverlayKind::Scores { edit: row.map(|r| (r, String::new())) }, tics: 0, post_game: true });
+                    dead_tics = 0;
+                } else { let (l, n) = respawn(&maps, &level, mapnum)?; level = l; mapnum = n; dead_tics = 0; }
+            }
+        } else {
+            level.move_doors();
+            level.move_pwalls();
+            level.control_movement(&renderer.tables, turn, side, cy);
+            level.cmd_use(ctl.down(&k, Act::Use) || tf.use_);
+            let attack = ctl.down(&k, Act::Fire) || events.mouse_state().left() || tf.fire;
+            let mut wk = [Scancode::Num1, Scancode::Num2, Scancode::Num3, Scancode::Num4].map(|s| k.is_scancode_pressed(s));
+            if tf.weapon_next {
+                // cycle to the next owned weapon (knife, pistol, machine gun, chain gun)
+                let best = level.stats.best_weapon as usize;
+                wk[(level.chosen_weapon as usize + 1) % (best + 1)] = true;
+            }
+            level.player_weapon_tick(attack, wk);
+            level.run_actors();
+            level.update_lights(tics);
+            if std::env::var("WOLF_FLASH").is_ok() { let (px, py) = (level.player.x, level.player.y); level.flash(px, py, 0.8, 7.0, 6); }
+        }
+        level.madenoise = false;
+        // palette flashes (UpdatePaletteShifts)
+        let mut red = 0;
+        if level.damage_flash > 0 { red = (level.damage_flash / 10 + 1).min(6); level.damage_flash = (level.damage_flash - tics).max(0); }
+        let mut white = 0;
+        if level.bonus_flash > 0 { white = (level.bonus_flash / 6 + 1).min(3); level.bonus_flash = (level.bonus_flash - tics).max(0); }
+        if level.dead { red = 6; }
+        if red != shift_red || white != shift_white {
+            palette = make_palette(red, white);
+            shift_red = red;
+            shift_white = white;
+        }
+
+        if let Some(a) = audio.as_ref() {
+            if let Some(ov) = overlay.as_ref() {
+                let victory = matches!(ov.kind, OverlayKind::Victory | OverlayKind::Text { end: true, .. });
+                let key = (u32::MAX - 1, victory as usize);
+                if music_for != Some(key) { a.play_music(if victory { sounds::mus::URAHERO_MUS } else { sounds::mus::ROSTER_MUS }); music_for = Some(key); }
+            } else if let Some(mn) = menu.as_ref() {
+                let key = (u32::MAX, if mn.on_title() { 1 } else { 2 });
+                if music_for != Some(key) { a.play_music(if mn.on_title() { sounds::mus::NAZI_NOR_MUS } else { sounds::mus::WONDERIN_MUS }); music_for = Some(key); }
+            } else if inter.is_none() && level.exit.is_none() {
+                let key = (level.serial, mapnum);
+                if music_for != Some(key) { a.play_music(song_for(mapnum)); music_for = Some(key); }
+            } else if inter.is_some() && music_for.map(|k| k.1) != Some(usize::MAX) {
+                a.play_music(sounds::mus::ENDLEVEL_MUS);
+                music_for = Some((0, usize::MAX));
+            }
+            let evs: Vec<_> = level.sounds.drain(..).collect();
+            for ev in evs {
+                if ev.if_idle && a.is_playing() { continue; }
+                match ev.pos {
+                    Some((x, y)) => { let (l, r) = level.sound_loc(&renderer.tables, x, y); a.play(ev.id, l, r); }
+                    None => a.play(ev.id, 0, 0),
+                }
+            }
+            if let Some(it) = inter.as_mut() { for s in it.sounds.drain(..) { a.play(s, 0, 0); } }
+        }
+        // ---- presentation
+        let work_start = Instant::now();
+        let (ow, oh) = canvas.output_size()?;
+        let safe = if platform::MOBILE || touch.active {
+            std::env::var("WOLF_SAFE").ok().and_then(|s| { let v: Vec<i32> = s.split(',').filter_map(|x| x.trim().parse().ok()).collect(); (v.len() == 4).then(|| (v[0], v[1], v[2], v[3])) })
+                .unwrap_or_else(platform::safe_insets)
+        } else { (0, 0, 0, 0) };
+        touch.safe = safe;
+        // portrait: dragging the handle resizes the picture
+        if let Some(y) = touch.drag_to.take() {
+            let (iw, ih) = (oh as i32 - safe.1 - safe.3, 0);
+            let _ = (iw, ih);
+            let uw = ow as i32 - safe.0 - safe.2;
+            let uh = oh as i32 - safe.1 - safe.3;
+            if video::is_portrait(uw, uh) {
+                let pct = ((y - safe.1) * 100 / uh.max(1)).clamp(30, 97);
+                let auto = uw * 3 / 4 * 100 / uh.max(1);
+                vset.portrait_split = if (pct - auto).abs() <= 2 { 0 } else { pct };
+                if let Some(mn) = menu.as_mut() { mn.settings = vset; }
+            }
+        }
+        if touch.drag_ended { touch.drag_ended = false; vset.save(); }
+        let lay = video::layout_safe(ow as i32, oh as i32, &vset, safe);
+        let game_view = menu.is_none() && overlay.is_none() && inter.is_none();
+        if (ow, oh) != tex_size {
+            tex = tc.create_texture_streaming(PixelFormatEnum::ARGB8888, ow, oh).map_err(|e| e.to_string())?;
+            tex_size = (ow, oh);
+            out_buf = vec![0u32; (ow * oh) as usize];
+        }
+        {
+            let portrait = video::is_portrait(ow as i32 - safe.0 - safe.2, oh as i32 - safe.1 - safe.3);
+            let bottom = if lay.bar.is_some() { lay.bar.map_or(0, |b| b.y + b.h) } else { lay.view.y + lay.view.h };
+            touch.set_picture(bottom.max(lay.area.y + lay.area.h.min(oh as i32)), game_view && portrait && !vset.portrait_fill);
+        }
+        if game_view {
+            renderer.resize(lay.render_w, lay.render_h, lay.classic);
+            renderer.light_mode = vset.lighting;
+            renderer.draw_frame(&mut level, &vswap, &palette);
+        }
+        if let Some(g) = gfx.as_mut() {
+            if let Some(it) = inter.as_ref() { it.draw(&mut ui, g); }
+            if let Some(ov) = overlay.as_ref() {
+                match &ov.kind {
+                    OverlayKind::Victory => inter::draw_victory(&mut ui, g, &ratios, level.difficulty),
+                    OverlayKind::Text { art, page, .. } => art.draw_page(*page, &mut ui, g),
+                    OverlayKind::Scores { edit } => hs.draw(&mut ui, g, edit.as_ref().map(|(r, n)| (*r, n.as_str()))),
+                }
+            } else if let Some(mn) = menu.as_mut() { mn.draw(&mut ui, g); } else { hud::draw_status(&mut ui, g, &level); }
+        }
+        if game_view && gfx.is_some() {
+            video::compose_game(&mut out_buf, &lay, &renderer.screen, renderer.vw, renderer.vh, &ui, &palette);
+        } else if game_view {
+            // no graphics: just the 3D view
+            video::compose_game(&mut out_buf, &video::Layout { bar: None, ..lay }, &renderer.screen, renderer.vw, renderer.vh, &ui, &palette);
+        } else {
+            video::compose_ui(&mut out_buf, &lay, &ui, &palette);
+        }
+        if touch.active { touch.draw(&mut out_buf, ow as i32, oh as i32, !game_view); }
+        {
+            let bytes: &[u8] = unsafe { std::slice::from_raw_parts(out_buf.as_ptr() as *const u8, out_buf.len() * 4) };
+            tex.update(None, bytes, ow as usize * 4).map_err(|e| e.to_string())?;
+        }
+        work_total += work_start.elapsed();
+        canvas.copy(&tex, None, None)?;
+        canvas.present();
+        frames += 1;
+        if debug && frames % 20 == 0 {
+            let s = &level.stats;
+            let _ = canvas.window_mut().set_title(&format!("Wolf3D (Rust) | Health {} Ammo {} Score {} Lives {} Keys {:02b} Treasure {}/{} Kills {}/{} Secrets {}",
+                s.health, s.ammo, s.score, s.lives, s.keys, s.treasure_count, s.treasure_total, s.kill_count, s.kill_total, s.secret_count));
+        }
+        if let Ok(path) = std::env::var("WOLF_SHOT") {
+            if frames == shot_frame {
+                if std::env::var("WOLF_DEBUG").is_ok() { eprintln!("{}x{}: render+compose avg {:.2} ms/frame (3D {}x{})", ow, oh, work_total.as_secs_f64() * 1000.0 / frames as f64, renderer.vw, renderer.vh); }
+                let mut ppm = format!("P6\n{} {}\n255\n", ow, oh).into_bytes();
+                for px in &out_buf { ppm.extend_from_slice(&[(px >> 16) as u8, (px >> 8) as u8, *px as u8]); }
+                std::fs::write(path, ppm).map_err(|e| e.to_string())?;
+                break 'main;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Android entry point: SDL's Java activity loads this library and calls `SDL_main` on its own thread.
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "C" fn SDL_main(_argc: std::os::raw::c_int, _argv: *mut *mut std::os::raw::c_char) -> std::os::raw::c_int {
+    match run() {
+        Ok(()) => 0,
+        Err(e) => { platform::fatal(&e); 1 }
+    }
+}

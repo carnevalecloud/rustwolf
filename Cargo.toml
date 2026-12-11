@@ -1,0 +1,15 @@
+[package]
+name = "wolf3d"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "wolf3d"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "wolf3d"
+path = "src/main.rs"
+
+[dependencies]
+sdl2 = "0.39.0"
