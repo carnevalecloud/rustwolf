@@ -2,8 +2,8 @@
 //! regular levels, 8 is the boss floor (Hans drops the gold key to the victory door) and 9 is the secret floor
 //! (entered through the secret elevator behind a pushwall on floor 0), the same structure as the original episodes.
 //!
-//! A level is a binary space partition of the 62x62 interior into rooms and halls (each room is one "area"), joined by
-//! doors along a random spanning tree plus a few loops. The way from the start to the elevator is locked with the gold
+//! Levels grow from connected hall and room motifs into solid stone, retaining large uncarved wall masses.
+//! A spanning tree and optional loops determine doors, open junctions, and progression. The way from the start to the elevator is locked with the gold
 //! key, a side room with loot with the silver key, and secret rooms behind pushwalls hold treasure. Every candidate is
 //! validated (everything reachable, keys not behind their own doors) and regenerated if it fails.
 //! The result is deterministic in (seed, floor), so saved games and respawns rebuild the same map.
@@ -55,49 +55,92 @@ const THEMES: [Theme; 7] = [
     Theme { base: &[15], decor: &[14] },
 ];
 
-/// Reserve a corridor spine and branching hallways before subdividing the wings into chambers.
-fn partition(rng: &mut Rng, floor: usize) -> Vec<Rect> {
-    let spine = rng.range(25, 36);
-    let mut done = vec![Rect { x0: spine, x1: spine + 2, y0: 1, y1: 62 }];
-    let mut open = Vec::new();
-    let style = rng.below(3);
-    for (x0, x1) in [(1, spine - 2), (spine + 4, 62)] {
-        let ys = match style {
-            0 => vec![rng.range(25, 36)],
-            1 => vec![rng.range(16, 23), rng.range(40, 47)],
-            _ => if x0 == 1 { vec![rng.range(18, 29)] } else { vec![rng.range(34, 45)] },
-        };
-        let mut y0 = 1;
-        for y in ys {
-            open.push(Rect { x0, x1, y0, y1: y - 2 });
-            done.push(Rect { x0, x1, y0: y, y1: y + 2 });
-            y0 = y + 4;
-        }
-        open.push(Rect { x0, x1, y0, y1: 62 });
-    }
-    let target = (if floor == 8 { rng.range(25, 28) } else { rng.range(29, MAX_ROOMS as i32) }) as usize;
-    while !open.is_empty() {
-        let i = (0..open.len()).max_by_key(|&i| open[i].w() * open[i].h()).unwrap();
-        let r = open.swap_remove(i);
-        let (w,h) = (r.w(),r.h());
-        let (cv,ch) = (w >= 9,h >= 9);
-        if (!cv && !ch) || open.len() + done.len() + 1 >= target { done.push(r); continue; }
-        let vertical = if cv && ch { if w > h+3 { true } else if h > w+3 { false } else { rng.chance(50) } } else { cv };
-        if vertical {
-            let mid = (r.x0+r.x1)/2;
-            let s = rng.range((mid-3).max(r.x0+4),(mid+3).min(r.x1-4));
-            open.push(Rect { x1:s-1,..r }); open.push(Rect { x0:s+1,..r });
-        } else {
-            let mid = (r.y0+r.y1)/2;
-            let s = rng.range((mid-3).max(r.y0+4),(mid+3).min(r.y1-4));
-            open.push(Rect { y1:s-1,..r }); open.push(Rect { y0:s+1,..r });
-        }
-    }
-    if rng.chance(50) { for r in &mut done { *r=Rect{x0:r.y0,x1:r.y1,y0:r.x0,y1:r.x1}; } }
-    done
+/// Architectural profiles inspired by authored Wolf3D maps, not subdivisions
+/// of the entire interior. The uncarved remainder stays solid stone.
+#[derive(Clone, Copy, Debug)]
+enum Layout { Fortress, Compound, Labyrinth, Barracks }
+
+fn is_hall(r: Rect) -> bool { r.w().min(r.h()) <= 4 && r.w().max(r.h()) >= 9 }
+
+fn separated(a: Rect,b: Rect) -> bool {
+    a.x1+1 < b.x0 || b.x1+1 < a.x0 || a.y1+1 < b.y0 || b.y1+1 < a.y0
 }
 
-fn is_hall(r: Rect) -> bool { r.w().min(r.h()) <= 3 && r.w().max(r.h()) >= 8 }
+/// Shared wall frontage, used to favor meaningful loops and cell clusters.
+fn frontage(a: Rect,b: Rect) -> i32 {
+    if a.x1+2==b.x0 || b.x1+2==a.x0 {
+        (a.y1.min(b.y1)-a.y0.max(b.y0)+1).max(0)
+    } else if a.y1+2==b.y0 || b.y1+2==a.y0 {
+        (a.x1.min(b.x1)-a.x0.max(b.x0)+1).max(0)
+    } else { 0 }
+}
+
+/// Grow a connected compound into a solid 64x64 map. Each new footprint
+/// attaches to a room or hall through a one-tile wall; unused land is never
+/// automatically filled. Different attachment motifs produce chains of halls,
+/// rows of cells, offset chambers, courtyard-like hubs and loops around stone.
+fn partition(rng: &mut Rng, floor: usize) -> Vec<Rect> {
+    let style = match rng.below(4) {
+        0=>Layout::Fortress,1=>Layout::Compound,2=>Layout::Labyrinth,_=>Layout::Barracks
+    };
+    let (target, budget, hall_chance) = if floor==9 {
+        (rng.range(15,21), rng.range(1150,1550), 48)
+    } else { match style {
+        Layout::Fortress => (rng.range(21,27),rng.range(1550,2050),40),
+        Layout::Compound => (rng.range(25,32),rng.range(1900,2450),32),
+        Layout::Labyrinth => (rng.range(24,32),rng.range(1450,1950),62),
+        Layout::Barracks => (rng.range(26,34),rng.range(1750,2300),38),
+    }};
+    let (w,h) = if rng.chance(50) { (rng.range(10,17),3) } else { (3,rng.range(10,17)) };
+    let x0=rng.range(16,46-w); let y0=rng.range(16,46-h);
+    let mut rooms=vec![Rect{x0,y0,x1:x0+w-1,y1:y0+h-1}];
+    let mut area=w*h;
+    while rooms.len() < target as usize {
+        let mut best: Option<(Rect,i32)> = None;
+        for _ in 0..220 {
+            let parent=rooms[rng.below(rooms.len())];
+            let dir=rng.below(4);
+            let hall=is_hall(parent);
+            let make_hall=rng.chance(if hall {hall_chance/2} else {(hall_chance+18).min(90)});
+            let (w,h)=if make_hall {
+                let width=rng.range(2,4);
+                let length=rng.range(9,23);
+                if rng.chance(50) {(width,length)} else {(length,width)}
+            } else if hall && matches!(style,Layout::Barracks) && rng.chance(70) {
+                (rng.range(4,7),rng.range(4,8))
+            } else if rng.chance(18) {
+                (rng.range(10,16),rng.range(9,14))
+            } else {
+                (rng.range(4,10),rng.range(4,10))
+            };
+            // Slide the attachment along the parent's edge instead of lining
+            // everything up on a regular grid. At least two shared floor tiles.
+            let (x,y)=match dir {
+                0 => (parent.x1+2,rng.range(parent.y0-h+2,parent.y1-1)),
+                1 => (rng.range(parent.x0-w+2,parent.x1-1),parent.y0-h-1),
+                2 => (parent.x0-w-1,rng.range(parent.y0-h+2,parent.y1-1)),
+                _ => (rng.range(parent.x0-w+2,parent.x1-1),parent.y1+2),
+            };
+            let r=Rect{x0:x,y0:y,x1:x+w-1,y1:y+h-1};
+            if !inside(r.x0,r.y0) || !inside(r.x1,r.y1) ||
+                rooms.iter().any(|&q| !separated(q,r)) || area+w*h>budget { continue; }
+            let joins=rooms.iter().filter(|&&q| frontage(q,r)>=2).count() as i32;
+            if joins==0 {continue;}
+            let mut score=rng.range(0,95)+joins.min(3)*9;
+            // Mix hubs, straight hall runs, and small rooms off halls; avoid
+            // uniformly filling the whole map or making every room a giant box.
+            if hall != make_hall {score+=12;}
+            if make_hall && w.max(h)>=14 {score+=8;}
+            if matches!(style,Layout::Labyrinth) && make_hall {score+=9;}
+            if matches!(style,Layout::Barracks) && hall && !make_hall {score+=12;}
+            if area < budget*2/3 {score+=(w*h/16).min(9);}
+            if best.is_none_or(|(_,v)|score>v) {best=Some((r,score));}
+        }
+        let Some((r,_))=best else {break};
+        area+=r.w()*r.h();rooms.push(r);
+    }
+    rooms
+}
 
 fn legacy_partition(rng: &mut Rng) -> Vec<Rect> {
     let mut open = vec![Rect { x0: 1, y0: 1, x1: 62, y1: 62 }];
@@ -243,15 +286,15 @@ fn find(u: &mut [usize], a: usize) -> usize { let mut a = a; while u[a] != a { u
 
 pub fn generate(seed: u64, floor: usize) -> Option<MapData> {
     if floor >= 10 { return None; }
-    for attempt in 0..80u64 {
+    for attempt in 0..112u64 {
         let mut rng = Rng(seed ^ (floor as u64 + 1).wrapping_mul(0xa24b_aed4_963e_e407) ^ attempt.wrapping_mul(0x9fb2_1c65_1e98_df25));
         rng.next();
-        if let Some(m) = build(&mut rng, seed, floor, attempt >= 64) { return Some(m); }
+        if let Some(m) = build(&mut rng, seed, floor, attempt >= 96) { return Some(m); }
     }
     Some(fallback(floor))
 }
 
-/// A single room with the exit: only used if 80 attempts in a row fail, which should never happen.
+/// A single room with the exit: only used if 112 attempts in a row fail, which should never happen.
 fn fallback(floor: usize) -> MapData {
     let mut p0 = vec![1u16; N * N];
     let mut p1 = vec![0u16; N * N];
@@ -269,7 +312,8 @@ fn build(rng: &mut Rng, seed: u64, floor: usize, recovery: bool) -> Option<MapDa
 
     // ---- rooms
     let rects = if recovery { legacy_partition(rng) } else { partition(rng, floor) };
-    if rects.len() < 8 { return None; }
+    if rects.len() < if recovery { 8 } else if secret_floor { 12 } else { 17 } { return None; }
+    if !recovery && (rects.iter().filter(|&&r| is_hall(r)).count()<3 || rects.iter().map(|r| r.w()*r.h()).sum::<i32>() < if secret_floor { 850 } else { 1250 }) { return None; }
     let mut owner = vec![-1i16; N * N];
     let mut rooms = Vec::new();
     for (i, r) in rects.iter().enumerate() {
@@ -285,10 +329,11 @@ fn build(rng: &mut Rng, seed: u64, floor: usize, recovery: bool) -> Option<MapDa
 
     // ---- secret rooms
     let edges_all = g.scan_edges();
-    let mut want = if floor == 0 { 2 } else if boss { 0 } else if g.rng.chance(65) { 1 } else if g.rng.chance(30) { 2 } else { 0 };
+    let mut want = if floor == 0 { 3 } else if boss { 1 } else { g.rng.range(2,4) as usize };
     if secret_floor { want = 0; }
     let mut order: Vec<usize> = (0..nrooms).collect();
     g.rng.shuffle(&mut order);
+    order.sort_by_key(|&r| (edges_all.keys().filter(|&&(a,b)| a==r || b==r).count(), g.rooms[r].r.w()*g.rooms[r].r.h()));
     let mut secrets: Vec<(usize, SecretOpt)> = Vec::new(); // (room, pushwall)
     let mut pad: Option<(i32, i32, i32, i32)> = None;     // elevator pad cell and its switch wall
     for &l in &order {
@@ -323,7 +368,7 @@ fn build(rng: &mut Rng, seed: u64, floor: usize, recovery: bool) -> Option<MapDa
                     if g.o(q.0, q.1) != l as i16 || q == c2 { continue; }
                     for sx in [1, -1] {
                         let (wx, wy) = (q.0 + sx, q.1);
-                        if g.o(wx, wy) >= 0 || !inside(wx, wy) || (wx, wy) == (o.px, o.py) { continue; }
+                        if g.o(wx, wy) >= 0 || g.o(wx+sx,wy)>=0 || !inside(wx, wy) || (wx, wy) == (o.px, o.py) { continue; }
                         if g.o(wx, wy - 1) >= 0 || g.o(wx, wy + 1) >= 0 { continue; }
                         found = Some((q.0, q.1, wx, wy));
                         break;
@@ -415,7 +460,7 @@ fn build(rng: &mut Rng, seed: u64, floor: usize, recovery: bool) -> Option<MapDa
     let comp = g.comp_of(0, &tree, &lockb);
     let mut extra: Vec<((usize, usize), (i32, i32, bool))> = Vec::new();
     for &(a, b) in &pairs {
-        if spots.contains_key(&(a, b)) || comp[a] != comp[b] || !g.rng.chance(if recovery { 35 } else { 52 }) { continue; }
+        if spots.contains_key(&(a, b)) || comp[a] != comp[b] || !g.rng.chance(if recovery { 35 } else { 72 }) { continue; }
         let cands = edges[&(a, b)].clone();
         if let Some(spot) = g.pick_door(&cands) { g.special[ix(spot.0, spot.1)] = true; extra.push(((a, b), spot)); }
     }
@@ -428,7 +473,7 @@ fn build(rng: &mut Rng, seed: u64, floor: usize, recovery: bool) -> Option<MapDa
             .chain(extra.iter().map(|&(p,s)| (p,s,0))) {
             let (a,b) = pair;
             if lock == 0 && ((is_hall(g.rooms[a].r) && is_hall(g.rooms[b].r))
-                || ((is_hall(g.rooms[a].r) || is_hall(g.rooms[b].r)) && g.rng.chance(22))) {
+                || ((is_hall(g.rooms[a].r) || is_hall(g.rooms[b].r)) && g.rng.chance(45))) {
                 let (ra,rb) = (find(&mut area_union,a),find(&mut area_union,b));
                 area_union[ra]=rb;
                 arches.push((pair,spot));
@@ -533,7 +578,7 @@ fn build(rng: &mut Rng, seed: u64, floor: usize, recovery: bool) -> Option<MapDa
         for (x, y) in er.cells() {
             for sx in [1, -1] {
                 let (wx, wy) = (x + sx, y);
-                if g.o(wx, wy) >= 0 || !inside(wx, wy) || g.o(wx, wy - 1) >= 0 || g.o(wx, wy + 1) >= 0 { continue; }
+                if g.o(wx, wy) >= 0 || g.o(wx+sx,wy)>=0 || !inside(wx, wy) || g.o(wx, wy - 1) >= 0 || g.o(wx, wy + 1) >= 0 { continue; }
                 if g.floorcell[ix(wx,wy)] || g.near_special(wx, wy) || g.resv[ix(x, y)] || g.used[ix(x, y)] { continue; }
                 spots.push((x, y, wx, wy));
             }
@@ -606,6 +651,30 @@ fn build(rng: &mut Rng, seed: u64, floor: usize, recovery: bool) -> Option<MapDa
                 }
                 let _ = ok;
             }
+        }
+    }
+    // Carve architectural negative space inside chambers: solid piers,
+    // thick inset corners, and short dividing walls. Keep the door approach,
+    // patrol paths, keys, and special cells clear. This creates actual changes
+    // in the raycast geometry, rather than merely placing decorative sprites.
+    if !recovery {
+        for &r in &normals {
+            let rc=g.rooms[r].r;
+            if r==start_room || r==exit_room || is_hall(rc) || rc.w().min(rc.h())<7 {continue;}
+            let cx=(rc.x0+rc.x1)/2;let cy=(rc.y0+rc.y1)/2;
+            let pattern=g.rng.below(6);
+            let shape=match pattern {
+                0=>continue,
+                1=>Rect{x0:cx-1,y0:cy-1,x1:cx+1,y1:cy+1},
+                2=>Rect{x0:rc.x0,y0:rc.y0,x1:rc.x0+2,y1:rc.y0+2},
+                3=>Rect{x0:rc.x1-2,y0:rc.y1-2,x1:rc.x1,y1:rc.y1},
+                4=>Rect{x0:cx,y0:rc.y0,x1:cx,y1:cy},
+                _=>Rect{x0:rc.x0,y0:cy,x1:cx,y1:cy},
+            };
+            let cells=shape.cells();
+            if cells.iter().any(|&(x,y)| (-1..=1).any(|dy| (-1..=1).any(|dx|
+                inside(x+dx,y+dy) && (g.resv[ix(x+dx,y+dy)] || g.used[ix(x+dx,y+dy)] || g.special[ix(x+dx,y+dy)])))) {continue;}
+            for (x,y) in cells {let i=ix(x,y);g.p0[i]=g.rooms[r].wall as u16;g.floorcell[i]=false;g.block[i]=true;}
         }
     }
     // Interior columns and short wall-like rows create cover and break up large
@@ -747,7 +816,7 @@ fn build(rng: &mut Rng, seed: u64, floor: usize, recovery: bool) -> Option<MapDa
 
     // ---- validate
     if !g.valid(&door_list) { return None; }
-    let name = format!("Infinite {}", floor + 1);
+    let name = if recovery { format!("Infinite {} (recovery)", floor+1) } else { format!("Infinite {}", floor + 1) };
     let (p0, p1) = (g.p0, g.p1);
     Some(MapData { name, width: N, height: N, planes: [p0, p1, vec![0; N * N]] })
 }
@@ -833,29 +902,32 @@ mod tests {
     }
 
     #[test]
-    fn corridor_first_partitions_have_a_spine_and_branches() {
+    fn solid_first_layouts_leave_stone_and_connected_footprints() {
         for seed in 0..128 {
-            let mut rng = Rng(seed);
-            let rooms = partition(&mut rng, 1);
-            assert!(rooms.len() <= MAX_ROOMS);
-            assert!(rooms.iter().any(|r| is_hall(*r) && r.w().max(r.h()) == 62));
-            assert!(rooms.iter().filter(|r| is_hall(**r)).count() >= 3);
-            let mut used = [false; N*N];
-            for r in rooms { for (x,y) in r.cells() { assert!(inside(x,y)); assert!(!used[ix(x,y)]); used[ix(x,y)]=true; } }
+            let mut rng=Rng(seed);
+            let rooms=partition(&mut rng,1);
+            assert!(rooms.len()<=MAX_ROOMS);
+            let area:i32=rooms.iter().map(|r|r.w()*r.h()).sum();
+            assert!(area<=2450);
+            for (i,&r) in rooms.iter().enumerate() {
+                assert!(inside(r.x0,r.y0)&&inside(r.x1,r.y1));
+                assert!(rooms[..i].iter().all(|&q|separated(q,r)));
+                if i>0 {assert!(rooms[..i].iter().any(|&q|frontage(q,r)>=2));}
+            }
         }
     }
 
     #[test]
-    fn generated_maps_include_long_walkable_corridors() {
-        for seed in 1..=20u64 {
-            let m = generate(seed, 2).unwrap();
-            let open = |x: usize, y: usize| {
-                let i=y*N+x;
-                m.planes[0][i]>=107 || m.planes[0][i]==106
-            };
-            assert!((1..=62).any(|a| (1..=23).any(|b|
-                (b..b+40).all(|t| open(a,t)) || (b..b+40).all(|t| open(t,a)))),
-                "seed {seed}: missing corridor spine");
+    fn generated_maps_retain_large_solid_masses() {
+        for seed in 1..=30u64 {
+            let m=generate(seed,2).unwrap();
+            assert!(!m.name.contains("recovery") && !m.name.contains("plain"),"seed {seed}: recovery");
+            let solid=|x:usize,y:usize| (1..=28).contains(&m.planes[0][y*N+x]);
+            let mass=(1..=56).any(|y| (1..=56).any(|x|
+                (y..y+7).all(|yy|(x..x+7).all(|xx|solid(xx,yy)))));
+            assert!(mass,"seed {seed}: missing solid mass");
+            let walls=count(&m,0,|v|(1..=28).contains(&v));
+            assert!(walls>=1500,"seed {seed}: too little solid stone");
         }
     }
 
