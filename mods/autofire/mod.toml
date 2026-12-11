@@ -1,0 +1,3 @@
+title = "Autofire"
+description = "Automatically fires the selected weapon when a living enemy is centered in your view and unobstructed. Uses normal ammo and firing speed. Combine with Touch aim assist for mobile play."
+autofire = true

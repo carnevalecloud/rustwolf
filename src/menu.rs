@@ -180,7 +180,7 @@ impl Menu {
                     }
                 }
                 Page::Controls => {
-                    const ROWS: usize = 14;
+                    const ROWS: usize = 15;
                     if self.binding {
                         self.binding = false;
                         if !esc {
@@ -200,7 +200,8 @@ impl Menu {
                                 0..=9 => if ok { self.binding = true; self.sfx.push(snd::SHOOTSND); },
                                 10 => { self.controls.mouse = !self.controls.mouse; self.sfx.push(snd::MOVEGUN1SND); return Action::Controls(self.controls); }
                                 11 => { self.controls.sensitivity = (self.controls.sensitivity + dir).clamp(0, 12); self.sfx.push(snd::MOVEGUN1SND); return Action::Controls(self.controls); }
-                                12 => if ok { self.controls = crate::input::Controls::default(); self.sfx.push(snd::SHOOTSND); return Action::Controls(self.controls); },
+                                12 => { self.controls.aim_assist = !self.controls.aim_assist; self.sfx.push(snd::MOVEGUN1SND); return Action::Controls(self.controls); }
+                                13 => if ok { self.controls = crate::input::Controls::default(); self.sfx.push(snd::SHOOTSND); return Action::Controls(self.controls); },
                                 _ => if ok { self.controls = crate::input::Controls::wasd(); self.sfx.push(snd::SHOOTSND); return Action::Controls(self.controls); },
                             }
                         }
@@ -327,7 +328,7 @@ impl Menu {
             Page::Controls => {
                 let small = g.font(0);
                 f.draw(s, 100, 34, "Controls", READHCOLOR);
-                window(s, 30, 48, 260, 14 * 9 + 8);
+                window(s, 30, 48, 260, 15 * 9 + 8);
                 let c = &self.controls;
                 for (i, a) in crate::input::ACTS.iter().enumerate() {
                     let y = 52 + i as i32 * 9;
@@ -340,6 +341,7 @@ impl Menu {
                 let rows = [
                     format!("Mouse turning: {}", if c.mouse { "On" } else { "Off" }),
                     format!("Mouse sensitivity: {}", c.sensitivity),
+                    format!("Touch aim assist: {}", if c.aim_assist { "On" } else { "Off" }),
                     "Reset to original keys".to_string(),
                     "Use WASD preset".to_string(),
                 ];

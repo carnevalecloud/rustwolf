@@ -55,8 +55,51 @@ const THEMES: [Theme; 7] = [
     Theme { base: &[15], decor: &[14] },
 ];
 
-/// Splits the interior into rooms and halls: the biggest piece is always split next until there are enough rooms.
-fn partition(rng: &mut Rng) -> Vec<Rect> {
+/// Reserve a corridor spine and branching hallways before subdividing the wings into chambers.
+fn partition(rng: &mut Rng, floor: usize) -> Vec<Rect> {
+    let spine = rng.range(25, 36);
+    let mut done = vec![Rect { x0: spine, x1: spine + 2, y0: 1, y1: 62 }];
+    let mut open = Vec::new();
+    let style = rng.below(3);
+    for (x0, x1) in [(1, spine - 2), (spine + 4, 62)] {
+        let ys = match style {
+            0 => vec![rng.range(25, 36)],
+            1 => vec![rng.range(16, 23), rng.range(40, 47)],
+            _ => if x0 == 1 { vec![rng.range(18, 29)] } else { vec![rng.range(34, 45)] },
+        };
+        let mut y0 = 1;
+        for y in ys {
+            open.push(Rect { x0, x1, y0, y1: y - 2 });
+            done.push(Rect { x0, x1, y0: y, y1: y + 2 });
+            y0 = y + 4;
+        }
+        open.push(Rect { x0, x1, y0, y1: 62 });
+    }
+    let target = (if floor == 8 { rng.range(25, 28) } else { rng.range(29, MAX_ROOMS as i32) }) as usize;
+    while !open.is_empty() {
+        let i = (0..open.len()).max_by_key(|&i| open[i].w() * open[i].h()).unwrap();
+        let r = open.swap_remove(i);
+        let (w,h) = (r.w(),r.h());
+        let (cv,ch) = (w >= 9,h >= 9);
+        if (!cv && !ch) || open.len() + done.len() + 1 >= target { done.push(r); continue; }
+        let vertical = if cv && ch { if w > h+3 { true } else if h > w+3 { false } else { rng.chance(50) } } else { cv };
+        if vertical {
+            let mid = (r.x0+r.x1)/2;
+            let s = rng.range((mid-3).max(r.x0+4),(mid+3).min(r.x1-4));
+            open.push(Rect { x1:s-1,..r }); open.push(Rect { x0:s+1,..r });
+        } else {
+            let mid = (r.y0+r.y1)/2;
+            let s = rng.range((mid-3).max(r.y0+4),(mid+3).min(r.y1-4));
+            open.push(Rect { y1:s-1,..r }); open.push(Rect { y0:s+1,..r });
+        }
+    }
+    if rng.chance(50) { for r in &mut done { *r=Rect{x0:r.y0,x1:r.y1,y0:r.x0,y1:r.x1}; } }
+    done
+}
+
+fn is_hall(r: Rect) -> bool { r.w().min(r.h()) <= 3 && r.w().max(r.h()) >= 8 }
+
+fn legacy_partition(rng: &mut Rng) -> Vec<Rect> {
     let mut open = vec![Rect { x0: 1, y0: 1, x1: 62, y1: 62 }];
     let mut done: Vec<Rect> = Vec::new();
     let target = rng.range(22, MAX_ROOMS as i32) as usize;
@@ -203,7 +246,7 @@ pub fn generate(seed: u64, floor: usize) -> Option<MapData> {
     for attempt in 0..80u64 {
         let mut rng = Rng(seed ^ (floor as u64 + 1).wrapping_mul(0xa24b_aed4_963e_e407) ^ attempt.wrapping_mul(0x9fb2_1c65_1e98_df25));
         rng.next();
-        if let Some(m) = build(&mut rng, seed, floor) { return Some(m); }
+        if let Some(m) = build(&mut rng, seed, floor, attempt >= 64) { return Some(m); }
     }
     Some(fallback(floor))
 }
@@ -219,13 +262,13 @@ fn fallback(floor: usize) -> MapData {
     MapData { name: format!("Infinite {} (plain)", floor + 1), width: N, height: N, planes: [p0, p1, vec![0; N * N]] }
 }
 
-fn build(rng: &mut Rng, seed: u64, floor: usize) -> Option<MapData> {
+fn build(rng: &mut Rng, seed: u64, floor: usize, recovery: bool) -> Option<MapData> {
     let boss = floor == 8;
     let secret_floor = floor == 9;
     let theme = &THEMES[((seed >> 7) as usize % 7 + floor) % 7];
 
     // ---- rooms
-    let rects = partition(rng);
+    let rects = if recovery { legacy_partition(rng) } else { partition(rng, floor) };
     if rects.len() < 8 { return None; }
     let mut owner = vec![-1i16; N * N];
     let mut rooms = Vec::new();
@@ -250,7 +293,7 @@ fn build(rng: &mut Rng, seed: u64, floor: usize) -> Option<MapData> {
     let mut pad: Option<(i32, i32, i32, i32)> = None;     // elevator pad cell and its switch wall
     for &l in &order {
         if secrets.len() >= want { break; }
-        if g.rooms[l].r.w() * g.rooms[l].r.h() < 6 { continue; }
+        if is_hall(g.rooms[l].r) || g.rooms[l].r.w() * g.rooms[l].r.h() < 6 || secrets.iter().any(|(_, o)| o.n == l) { continue; }
         let opts = g.secret_options(l);
         if opts.is_empty() { continue; }
         // the remaining rooms must stay connected without this one
@@ -307,6 +350,7 @@ fn build(rng: &mut Rng, seed: u64, floor: usize) -> Option<MapData> {
 
     let mut pairs: Vec<(usize, usize)> = edges.keys().cloned().collect();
     g.rng.shuffle(&mut pairs);
+    if !recovery { pairs.sort_by_key(|&(a,b)| 2 - is_hall(g.rooms[a].r) as u8 - is_hall(g.rooms[b].r) as u8); }
     let mut uf: Vec<usize> = (0..nrooms).collect();
     let mut tree: Vec<(usize, usize)> = Vec::new();
     let mut spots: BTreeMap<(usize, usize), (i32, i32, bool)> = BTreeMap::new();
@@ -327,7 +371,7 @@ fn build(rng: &mut Rng, seed: u64, floor: usize) -> Option<MapData> {
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nrooms];
     for &(a, b) in &tree { adj[a].push(b); adj[b].push(a); }
     let corner = [(1, 1), (62, 1), (1, 62), (62, 62)][g.rng.below(4)];
-    let mut by_corner: Vec<usize> = normals.iter().cloned().filter(|&r| g.rooms[r].r.w() * g.rooms[r].r.h() >= 12).collect();
+    let mut by_corner: Vec<usize> = normals.iter().cloned().filter(|&r| !is_hall(g.rooms[r].r) && g.rooms[r].r.w() * g.rooms[r].r.h() >= 12).collect();
     if by_corner.is_empty() { return None; }
     by_corner.sort_by_key(|&r| { let c = &g.rooms[r].r; (c.x0 - corner.0).abs() + (c.y0 - corner.1).abs() });
     let start_room = by_corner[0];
@@ -341,8 +385,8 @@ fn build(rng: &mut Rng, seed: u64, floor: usize) -> Option<MapData> {
         let r = queue[qi]; qi += 1;
         for &o in &adj[r] { if dist[o] < 0 { dist[o] = dist[r] + 1; parent[o] = r; queue.push(o); } }
     }
-    let exit_room = *normals.iter().filter(|&&r| r != start_room)
-        .max_by_key(|&&r| (dist[r], g.rooms[r].r.w() * g.rooms[r].r.h())).unwrap();
+    let exit_room = *normals.iter().filter(|&&r| r != start_room && !is_hall(g.rooms[r].r))
+        .max_by_key(|&&r| (dist[r], g.rooms[r].r.w() * g.rooms[r].r.h()))?;
     if dist[exit_room] < 3 { return None; }
     let mut path = vec![exit_room];
     while *path.last().unwrap() != start_room { let p = parent[*path.last().unwrap()]; path.push(p); }
@@ -359,7 +403,7 @@ fn build(rng: &mut Rng, seed: u64, floor: usize) -> Option<MapData> {
     let start_comp = comp1[start_room];
     let mut silver_room = None;
     if !secret_floor && !boss && floor >= 1 && comp1.iter().filter(|&&c| c == start_comp).count() >= 5 {
-        let mut leaves: Vec<usize> = normals.iter().cloned().filter(|&r| adj[r].len() == 1 && r != start_room && comp1[r] == start_comp && !path.contains(&r)).collect();
+        let mut leaves: Vec<usize> = normals.iter().cloned().filter(|&r| adj[r].len() == 1 && r != start_room && comp1[r] == start_comp && !path.contains(&r) && !is_hall(g.rooms[r].r)).collect();
         g.rng.shuffle(&mut leaves);
         if let Some(&r) = leaves.first() {
             locked[edge_idx(&tree, r, adj[r][0])] = 2;
@@ -371,9 +415,30 @@ fn build(rng: &mut Rng, seed: u64, floor: usize) -> Option<MapData> {
     let comp = g.comp_of(0, &tree, &lockb);
     let mut extra: Vec<((usize, usize), (i32, i32, bool))> = Vec::new();
     for &(a, b) in &pairs {
-        if spots.contains_key(&(a, b)) || comp[a] != comp[b] || !g.rng.chance(35) { continue; }
+        if spots.contains_key(&(a, b)) || comp[a] != comp[b] || !g.rng.chance(if recovery { 35 } else { 52 }) { continue; }
         let cands = edges[&(a, b)].clone();
         if let Some(spot) = g.pick_door(&cands) { g.special[ix(spot.0, spot.1)] = true; extra.push(((a, b), spot)); }
+    }
+
+    // Open corridor junctions share an engine area, preserving sound propagation.
+    let mut area_union: Vec<usize> = (0..nrooms).collect();
+    let mut arches = Vec::new();
+    if !recovery {
+        for (pair, spot, lock) in tree.iter().enumerate().map(|(i, &p)| (p, spots[&p], locked[i]))
+            .chain(extra.iter().map(|&(p,s)| (p,s,0))) {
+            let (a,b) = pair;
+            if lock == 0 && ((is_hall(g.rooms[a].r) && is_hall(g.rooms[b].r))
+                || ((is_hall(g.rooms[a].r) || is_hall(g.rooms[b].r)) && g.rng.chance(22))) {
+                let (ra,rb) = (find(&mut area_union,a),find(&mut area_union,b));
+                area_union[ra]=rb;
+                arches.push((pair,spot));
+            }
+        }
+        for &r in &normals {
+            let root=find(&mut area_union,r);
+            g.rooms[r].tile=AREA0+1+normals.iter().position(|&n| n==root)? as u16;
+        }
+        for (l,o) in &secrets { g.rooms[*l].tile=g.rooms[o.n].tile; }
     }
 
     // ---- carve: walls, floors, doors, pushwalls
@@ -389,9 +454,29 @@ fn build(rng: &mut Rng, seed: u64, floor: usize) -> Option<MapData> {
     let mut door_list: Vec<(i32, i32, bool, u8)> = Vec::new();
     for (i, &(a, b)) in tree.iter().enumerate() {
         let s = spots[&(a, b)];
-        door_list.push((s.0, s.1, s.2, locked[i]));
+        if !arches.iter().any(|&(p,_)| p==(a,b)) { door_list.push((s.0,s.1,s.2,locked[i])); }
     }
-    for (_, s) in &extra { door_list.push((s.0, s.1, s.2, 0)); }
+    for &(p,s) in &extra { if !arches.iter().any(|&(a,_)| a==p) { door_list.push((s.0,s.1,s.2,0)); } }
+    for &((a,b),(x,y,vertical)) in &arches {
+        g.p0[ix(x,y)]=g.rooms[a].tile;
+        g.floorcell[ix(x,y)]=true;
+        let sides=if vertical { [(x-1,y),(x+1,y)] } else { [(x,y-1),(x,y+1)] };
+        for (sx,sy) in sides { g.resv[ix(sx,sy)]=true; }
+        // Widen open corridor intersections to two or three tiles where possible.
+        for offset in [-1,1] {
+            let (nx,ny)=if vertical {(x,y+offset)} else {(x+offset,y)};
+            let (l,r)=if vertical {(g.o(nx-1,ny),g.o(nx+1,ny))} else {(g.o(nx,ny-1),g.o(nx,ny+1))};
+            if inside(nx,ny) && g.o(nx,ny)<0 && l>=0 && r>=0 &&
+                ((l as usize==a && r as usize==b) || (l as usize==b && r as usize==a)) &&
+                !g.rooms[l as usize].secret && !g.rooms[r as usize].secret && !g.special[ix(nx,ny)] &&
+                !(-1..=1).any(|dy| (-1..=1).any(|dx| inside(nx+dx,ny+dy) && (nx+dx,ny+dy)!=(x,y) && g.special[ix(nx+dx,ny+dy)])) {
+                g.p0[ix(nx,ny)]=g.rooms[a].tile; g.floorcell[ix(nx,ny)]=true;
+                let ss=if vertical {[(nx-1,ny),(nx+1,ny)]} else {[(nx,ny-1),(nx,ny+1)]};
+                for (sx,sy) in ss { g.resv[ix(sx,sy)]=true; }
+            }
+        }
+    }
+    if door_list.len()>63 { return None; }
     for &(x, y, vertical, lock) in &door_list {
         g.p0[ix(x, y)] = 90 + 2 * lock as u16 + if vertical { 0 } else { 1 };
         g.floorcell[ix(x, y)] = true;
@@ -449,7 +534,7 @@ fn build(rng: &mut Rng, seed: u64, floor: usize) -> Option<MapData> {
             for sx in [1, -1] {
                 let (wx, wy) = (x + sx, y);
                 if g.o(wx, wy) >= 0 || !inside(wx, wy) || g.o(wx, wy - 1) >= 0 || g.o(wx, wy + 1) >= 0 { continue; }
-                if g.near_special(wx, wy) || g.resv[ix(x, y)] || g.used[ix(x, y)] { continue; }
+                if g.floorcell[ix(wx,wy)] || g.near_special(wx, wy) || g.resv[ix(x, y)] || g.used[ix(x, y)] { continue; }
                 spots.push((x, y, wx, wy));
             }
         }
@@ -465,7 +550,7 @@ fn build(rng: &mut Rng, seed: u64, floor: usize) -> Option<MapData> {
     // ---- decorations on the walls
     for y in 1..63 { for x in 1..63 {
         let t = g.p0[ix(x, y)];
-        if g.o(x, y) >= 0 || t >= 90 || t == 21 || g.near_special(x, y) || !g.rng.chance(6) { continue; }
+        if g.o(x, y) >= 0 || g.floorcell[ix(x,y)] || t >= 90 || t == 21 || g.near_special(x, y) || !g.rng.chance(6) { continue; }
         let floors = DIRS.iter().filter(|&&(dx, dy)| g.o(x + dx, y + dy) >= 0).count();
         if floors == 1 { g.p0[ix(x, y)] = theme.decor[g.rng.below(theme.decor.len())] as u16; }
     } }
@@ -523,6 +608,25 @@ fn build(rng: &mut Rng, seed: u64, floor: usize) -> Option<MapData> {
             }
         }
     }
+    // Interior columns and short wall-like rows create cover and break up large
+    // chambers. Only blocking static codes are used, and final flood-fill checks
+    // reject any layout that isolates a walkable cell.
+    for &r in &normals {
+        let rc = g.rooms[r].r;
+        if r == start_room || r == exit_room || is_hall(rc) || rc.w().min(rc.h()) < 7 { continue; }
+        let pattern = g.rng.below(4);
+        if pattern == 0 { continue; }
+        let cx=(rc.x0+rc.x1)/2; let cy=(rc.y0+rc.y1)/2;
+        let cells = match pattern {
+            1 => vec![(cx-2,cy-2),(cx+2,cy-2),(cx-2,cy+2),(cx+2,cy+2)],
+            2 => vec![(cx-1,cy),(cx,cy),(cx+1,cy)],
+            _ => vec![(cx,cy-1),(cx,cy),(cx,cy+1)],
+        };
+        for (x,y) in cells {
+            let i=ix(x,y);
+            if !g.used[i] && !g.resv[i] && !g.block[i] { g.put(x,y,35); g.block[i]=true; }
+        }
+    }
     // blocking decorations along the walls of the bigger rooms
     for &r in &normals {
         let rc = g.rooms[r].r;
@@ -568,6 +672,9 @@ fn build(rng: &mut Rng, seed: u64, floor: usize) -> Option<MapData> {
             let mut n = (area as f32 / 55.0 * (0.8 + 0.08 * fl as f32)) as i32 + g.rng.range(0, 1);
             if secret_floor { n = (n * 2 / 3).max(1); }
             if treasure_room { n = n.max(2); }
+            if is_hall(rc) { n = (n / 2).max(1); }
+            else if area >= 65 && g.rng.chance(30) { n += 2; }
+            else if g.rng.chance(18) { n = 0; }
             for _ in 0..n {
                 let mut roll = g.rng.below(total_w as usize) as u32;
                 let mut kind = 0;
@@ -614,7 +721,7 @@ fn build(rng: &mut Rng, seed: u64, floor: usize) -> Option<MapData> {
         let pre = path[path.len() - 2];
         let rc = g.rooms[pre].r;
         let (bx, by) = ((rc.x0 + rc.x1) / 2, (rc.y0 + rc.y1) / 2);
-        if g.used[ix(bx, by)] || g.resv[ix(bx, by)] { return None; }
+        let (bx, by) = if g.used[ix(bx, by)] || g.resv[ix(bx, by)] || g.block[ix(bx, by)] { g.take_cell(pre)? } else { (bx,by) };
         g.put(bx, by, 214);
         g.must.push((bx, by, 1));
         for _ in 0..4 { if let Some((x, y)) = g.take_cell(pre) { let d = g.rng.below(4) as u16; g.put(x, y, 126 + d); } }
@@ -677,7 +784,7 @@ impl Gen<'_> {
         for r in self.rooms.iter().filter(|r| !r.secret) {
             for (x, y) in r.r.cells() { if self.block[ix(x, y)] { continue; } total += 1; if open[ix(x, y)] { reached += 1; } }
         }
-        if reached * 100 < total * 99 { return false; }
+        if reached != total { return false; }
         for d in &self.doors { if !open[ix(d.x, d.y)] { return false; } }
         // the cell in front of every pushwall is reachable
         for (i, &(px, py)) in self.pushes.iter().enumerate() {
@@ -722,6 +829,33 @@ mod tests {
                 assert!(m.planes[0].iter().all(|&v| v >= 107 || (90..=101).contains(&v) || v == 106 || (1..=28).contains(&v)), "seed {seed} floor {floor}: odd tile");
                 assert!(count(&m, 1, |v| (108..=259).contains(&v)) >= if floor == 9 { 3 } else { 10 }, "seed {seed} floor {floor}: enemies");
             }
+        }
+    }
+
+    #[test]
+    fn corridor_first_partitions_have_a_spine_and_branches() {
+        for seed in 0..128 {
+            let mut rng = Rng(seed);
+            let rooms = partition(&mut rng, 1);
+            assert!(rooms.len() <= MAX_ROOMS);
+            assert!(rooms.iter().any(|r| is_hall(*r) && r.w().max(r.h()) == 62));
+            assert!(rooms.iter().filter(|r| is_hall(**r)).count() >= 3);
+            let mut used = [false; N*N];
+            for r in rooms { for (x,y) in r.cells() { assert!(inside(x,y)); assert!(!used[ix(x,y)]); used[ix(x,y)]=true; } }
+        }
+    }
+
+    #[test]
+    fn generated_maps_include_long_walkable_corridors() {
+        for seed in 1..=20u64 {
+            let m = generate(seed, 2).unwrap();
+            let open = |x: usize, y: usize| {
+                let i=y*N+x;
+                m.planes[0][i]>=107 || m.planes[0][i]==106
+            };
+            assert!((1..=62).any(|a| (1..=23).any(|b|
+                (b..b+40).all(|t| open(a,t)) || (b..b+40).all(|t| open(t,a)))),
+                "seed {seed}: missing corridor spine");
         }
     }
 

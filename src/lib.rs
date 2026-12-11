@@ -420,14 +420,26 @@ pub fn run() -> Result<(), String> {
             level.move_pwalls();
             level.control_movement(&renderer.tables, turn, side, cy);
             level.cmd_use(ctl.down(&k, Act::Use) || tf.use_);
-            let attack = ctl.down(&k, Act::Fire) || events.mouse_state().left() || tf.fire;
+            let manual_attack = ctl.down(&k, Act::Fire) || events.mouse_state().left() || tf.fire;
+            let autofire = modcfg::get().autofire;
+            let touch_assist = ctl.aim_assist && (platform::MOBILE || touch.active);
+            // Respect deliberate look gestures; assist only while the touch fire
+            // button is held or autofire has acquired a nearby centered target.
+            if touch_assist && tf.look.abs() < 0.015 &&
+                (tf.fire || (autofire && level.autofire_target())) {
+                level.touch_aim_assist();
+            }
+            let auto_attack = autofire && level.autofire_target();
+            // Pistol and knife require a new press after their animation.
+            if auto_attack && !level.attacking && !manual_attack { level.fire_held = false; }
+            let attack = manual_attack || auto_attack;
             let mut wk = [Scancode::Num1, Scancode::Num2, Scancode::Num3, Scancode::Num4].map(|s| k.is_scancode_pressed(s));
             if tf.weapon_next {
                 // cycle to the next owned weapon (knife, pistol, machine gun, chain gun)
                 let best = level.stats.best_weapon as usize;
                 wk[(level.chosen_weapon as usize + 1) % (best + 1)] = true;
             }
-            level.player_weapon_tick(attack, wk);
+            level.player_weapon_tick_with_aim(attack, wk, touch_assist || autofire);
             level.run_actors();
             level.update_lights(tics);
             if std::env::var("WOLF_FLASH").is_ok() { let (px, py) = (level.player.x, level.player.y); level.flash(px, py, 0.8, 7.0, 6); }

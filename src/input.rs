@@ -22,6 +22,8 @@ pub struct Controls {
     /// Two keys per action: the first is what the menu rebinds, the second is a fixed alternate.
     pub keys: [[Option<Scancode>; 2]; 10],
     pub mouse: bool,
+    /// Gentle horizontal correction for touch firing (not keyboard or mouse).
+    pub aim_assist: bool,
     /// 0..=12, like the original's mouse adjustment.
     pub sensitivity: i32,
 }
@@ -35,6 +37,7 @@ impl Default for Controls {
         Controls {
             keys: [k(Up), k(Down), k(Left), k(Right), none, none, k(LAlt), k(LShift), k(LCtrl), k(Space)],
             mouse: true,
+            aim_assist: false,
             sensitivity: 5,
         }
     }
@@ -63,6 +66,7 @@ impl Controls {
         for line in t.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             let (k, v) = (k.trim(), v.trim());
+            if k == "aim_assist" { c.aim_assist = v == "1"; continue; }
             if k == "mouse" { c.mouse = v == "1"; continue; }
             if k == "sensitivity" { if let Ok(n) = v.parse::<i32>() { c.sensitivity = n.clamp(0, 12); } continue; }
             if let Some(i) = ACTS.iter().position(|a| a.1 == k) {
@@ -77,7 +81,7 @@ impl Controls {
 
     pub fn save(&self) {
         let _ = std::fs::create_dir_all(crate::save::dir());
-        let mut s = format!("mouse={}\nsensitivity={}\n", self.mouse as i32, self.sensitivity);
+        let mut s = format!("mouse={}\nsensitivity={}\naim_assist={}\n", self.mouse as i32, self.sensitivity, self.aim_assist as i32);
         for (i, a) in ACTS.iter().enumerate() {
             let n = |o: Option<Scancode>| o.map_or(String::new(), |k| k.name().to_string());
             s += &format!("{}={},{}\\n", a.1, n(self.keys[i][0]), n(self.keys[i][1])).replace("\\n", "\n");
