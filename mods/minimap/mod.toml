@@ -1,0 +1,9 @@
+# Minimap: a corner map of the area around you. Tab shows/hides it.
+# Everything else plays like the original game.
+title = "Minimap"
+description = "Shows walls, doors (gold/silver for keys) and elevators you have seen. Tab toggles."
+
+minimap = true
+minimap_tiles = 21            # width of the window in tiles (9-41)
+minimap_enemies = false       # true: mark enemies on tiles you have seen
+minimap_reveal_all = false    # true: show the whole level from the start

@@ -67,12 +67,22 @@ pub fn encode(l: &Level) -> Vec<u8> {
     for b in [l.madenoise, l.godmode, l.dead, l.attacking, l.fire_held, l.use_held] { w.b(b); }
     for r in &l.areaconnect { for &v in r { w.i(v); } }
     for &b in &l.areabyplayer { w.b(b); }
+    if crate::modcfg::get().infinite {
+        w.0.extend_from_slice(&crate::modcfg::randomizer_seed().to_le_bytes());
+        w.0.extend_from_slice(b"SEED");
+    }
     w.0
 }
 
 pub fn decode(maps: &Maps, bytes: &[u8]) -> Result<Level, String> {
     if bytes.len() < 4 || &bytes[..4] != MAGIC { return Err("not a saved game".into()); }
     let mut r = R(bytes, 4);
+    // generated episodes keep their seed at the end of the file
+    if bytes.len() >= 12 && &bytes[bytes.len() - 4..] == b"SEED" {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&bytes[bytes.len() - 12..bytes.len() - 4]);
+        crate::modcfg::set_seed(u64::from_le_bytes(b));
+    }
     let mapnum = r.u()?;
     let diff = r.u()?;
     DIFFICULTY.store(diff as u32, std::sync::atomic::Ordering::Relaxed);
@@ -124,11 +134,13 @@ pub fn decode(maps: &Maps, bytes: &[u8]) -> Result<Level, String> {
 }
 
 pub fn dir() -> PathBuf { crate::platform::user_dir() }
-fn path(slot: usize) -> PathBuf { dir().join(format!("save{}.sav", slot)) }
+/// Saved games and high scores live in a per-mod folder.
+pub fn game_dir() -> PathBuf { crate::modcfg::game_dir() }
+fn path(slot: usize) -> PathBuf { game_dir().join(format!("save{}.sav", slot)) }
 
 /// File layout: 32-byte NUL-padded name, then the encoded level.
 pub fn write_slot(slot: usize, name: &str, l: &Level) -> Result<(), String> {
-    std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(game_dir()).map_err(|e| e.to_string())?;
     let mut out = vec![0u8; 32];
     for (i, b) in name.bytes().take(31).enumerate() { out[i] = b; }
     out.extend(encode(l));

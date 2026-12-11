@@ -112,7 +112,18 @@ impl Level {
         i
     }
 
+    /// Enemy randomizer mod: the enemy type to spawn instead of `orig` on this tile.
+    fn randomize(&self, orig: Enemy, tx: usize, ty: usize, standing: bool) -> Enemy {
+        let m = crate::modcfg::get();
+        if !m.randomizer || (standing && orig == Enemy::Dog) { return orig; }
+        let mut pool = vec![Enemy::Guard, Enemy::Officer, Enemy::Ss];
+        if m.randomizer_mutants { pool.push(Enemy::Mutant); }
+        if m.randomizer_dogs && !standing { pool.push(Enemy::Dog); }
+        pool[crate::modcfg::pick_index(crate::modcfg::randomizer_seed(), self.mapnum, tx, ty, pool.len())]
+    }
+
     pub fn spawn_stand(&mut self, which: Enemy, tx: usize, ty: usize, dir: i32) {
+        let which = self.randomize(which, tx, ty, true);
         let state = match which {
             Enemy::Guard => st::GRDSTAND, Enemy::Officer => st::OFCSTAND, Enemy::Mutant => st::MUTSTAND,
             Enemy::Ss => st::SSSTAND, Enemy::Dog => return,
@@ -135,14 +146,14 @@ impl Level {
         let diff = self.difficulty;
         let a = &mut self.actors[i];
         a.class = class_of(which);
-        a.hitpoints = STARTHP[diff][which as usize];
+        a.hitpoints = crate::modcfg::scale(STARTHP[diff][which as usize], crate::modcfg::get().enemy_health_pct);
         a.dir = (dir * 2) as u8;
         a.flags |= FL_SHOOTABLE;
     }
 
     pub fn spawn_boss(&mut self, tx: usize, ty: usize) {
         let i = self.spawn_new_obj(tx, ty, st::BOSSSTAND);
-        let hp = STARTHP[self.difficulty][4];
+        let hp = crate::modcfg::scale(STARTHP[self.difficulty][4], crate::modcfg::get().enemy_health_pct);
         let a = &mut self.actors[i];
         a.speed = SPDPATROL;
         a.class = Class::Boss;
@@ -158,6 +169,7 @@ impl Level {
     }
 
     pub fn spawn_patrol(&mut self, which: Enemy, tx: usize, ty: usize, dir: i32) {
+        let which = self.randomize(which, tx, ty, false);
         let (state, speed) = match which {
             Enemy::Guard => (st::GRDPATH1, SPDPATROL), Enemy::Officer => (st::OFCPATH1, SPDPATROL),
             Enemy::Ss => (st::SSPATH1, SPDPATROL), Enemy::Mutant => (st::MUTPATH1, SPDPATROL),
@@ -165,7 +177,7 @@ impl Level {
         };
         let i = self.spawn_new_obj(tx, ty, state);
         self.stats.kill_total += 1;
-        let hp = STARTHP[self.difficulty][which as usize];
+        let hp = crate::modcfg::scale(STARTHP[self.difficulty][which as usize], crate::modcfg::get().enemy_health_pct);
         {
             let a = &mut self.actors[i];
             a.speed = speed;
@@ -612,6 +624,7 @@ impl Level {
     pub fn take_damage(&mut self, mut points: i32) {
         if self.dead { return; }
         if self.difficulty == 0 { points >>= 2; }
+        points = crate::modcfg::scale(points, crate::modcfg::get().enemy_damage_pct);
         if !self.godmode { self.stats.health -= points; }
         self.damage_flash += points;
         if self.stats.health <= 0 {
@@ -985,5 +998,19 @@ mod tests {
         assert_eq!(lv.stats.kill_count, 1);
         assert_eq!(lv.stats.score, 100);
         assert!(lv.statics.iter().any(|s| s.bonus == Some(Bonus::Clip2)));
+    }
+
+    #[test]
+    fn dog_dies_with_the_dog_death_sound() {
+        let Some(dir) = crate::find_data_dir() else { return };
+        let ext = crate::assets::detect_extension(&dir).unwrap();
+        let maps = Maps::load(&dir, &ext).unwrap();
+        let mut lv = Level::new(maps.load_map(0).unwrap(), 0).unwrap();
+        let d = lv.actors.iter().position(|a| a.class == Class::Dog).expect("E1M1 has dogs");
+        lv.damage_actor(d, 500);
+        lv.sounds.clear();
+        for _ in 0..60 { lv.tics = 1; lv.do_actor(d); }
+        let ids: Vec<usize> = lv.sounds.iter().map(|e| e.id).collect();
+        assert!(ids.contains(&snd::DOGDEATHSND), "dog death played {:?}", ids);
     }
 }

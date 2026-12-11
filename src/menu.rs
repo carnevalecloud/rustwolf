@@ -13,19 +13,19 @@ const HIGHLIGHT: u8 = 0x13;
 const READHCOLOR: u8 = 0x47;
 
 const MENU_X: i32 = 76;
-const MENU_Y: i32 = 55;
+const MENU_Y: i32 = 42;
 const MENU_W: i32 = 178;
-const MENU_H: i32 = 13 * 10 + 6;
+const MENU_H: i32 = 13 * 11 + 6;
 const NM_X: i32 = 50;
 const NM_Y: i32 = 100;
 const NM_W: i32 = 225;
 const NM_H: i32 = 13 * 4 + 15;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Action { None, NewGame(usize), Resume, Quit, Music(bool), Fx(bool), Load(usize), Scores, ReadThis, View(crate::video::Settings), Controls(crate::input::Controls) }
+pub enum Action { None, NewGame(usize), Resume, Quit, Music(bool), Fx(bool), Load(usize), Scores, ReadThis, View(crate::video::Settings), Controls(crate::input::Controls), ModChosen, Enhanced(bool) }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Page { Title, Main, Skill, Sound, ConfirmQuit, Load, Save, SaveName(usize), View, Controls }
+enum Page { Title, Main, Skill, Sound, ConfirmQuit, Load, Save, SaveName(usize), View, Controls, Mods }
 
 pub struct Menu {
     page: Page,
@@ -36,6 +36,7 @@ pub struct Menu {
     tics: i32,
     pub sound_on: bool,
     pub music_on: bool,
+    pub enhanced_sound: bool,
     /// sound effects to play: (sound id)
     pub sfx: Vec<usize>,
     slots: Vec<Option<String>>,
@@ -48,11 +49,19 @@ pub struct Menu {
     name: String,
     /// set when the player confirmed a save: (slot, name)
     pub save_request: Option<(usize, String)>,
+    mods: Vec<crate::modcfg::ModInfo>,
+    mods_cur: usize,
+    /// names of the mods that are on (list order)
+    active_mods: Vec<String>,
+    /// set when the selection on the Mods screen changed: the mods that should be on (empty = the original game)
+    pub mod_request: Option<Vec<String>>,
+    /// message shown on the Mods screen (e.g. a restart is needed)
+    pub notice: Option<String>,
 }
 
-const MAIN_ITEMS: [(&str, bool); 10] = [
+const MAIN_ITEMS: [(&str, bool); 11] = [
     ("New Game", true), ("Sound", true), ("Control", true), ("Load Game", true), ("Save Game", false),
-    ("Change View", true), ("Read This!", true), ("View Scores", true), ("Back to Demo", true), ("Quit", true),
+    ("Change View", true), ("Mods", true), ("Read This!", true), ("View Scores", true), ("Back to Demo", true), ("Quit", true),
 ];
 const SKILLS: [&str; 4] = ["Can I play, Daddy?", "Don't hurt me.", "Bring 'em on!", "I am Death incarnate!"];
 
@@ -77,15 +86,18 @@ fn blit(s: &mut [u8], g: &mut Gfx, name: &str, x: i32, y: i32) {
 
 impl Menu {
     pub fn new(ingame: bool, sound_on: bool, music_on: bool, slots: Vec<Option<String>>, settings: crate::video::Settings, controls: crate::input::Controls) -> Self {
-        Menu { slots, settings, controls, ctl_cur: 0, binding: false, view_cur: 0, ls_cur: 0, name: String::new(), save_request: None, page: if ingame { Page::Main } else { Page::Title }, cur: 0, skill_cur: 2, sound_cur: 0, ingame, tics: 0, sound_on, music_on, sfx: Vec::new() }
+        Menu { slots, settings, controls, ctl_cur: 0, binding: false, view_cur: 0, ls_cur: 0, name: String::new(), save_request: None, mods: crate::modcfg::list(), mods_cur: 0, active_mods: crate::modcfg::selected_names(), mod_request: None, notice: None, page: if ingame { Page::Main } else { Page::Title }, cur: 0, skill_cur: 2, sound_cur: 0, ingame, tics: 0, sound_on, music_on, enhanced_sound: crate::audio::load_enhanced(), sfx: Vec::new() }
     }
 
     pub fn on_title(&self) -> bool { self.page == Page::Title }
 
+    /// Refreshes the saved-game names (they are kept per mod).
+    pub fn set_slots(&mut self, slots: Vec<Option<String>>) { self.slots = slots; }
+
     fn items(&self) -> Vec<(String, bool)> {
         MAIN_ITEMS.iter().enumerate().map(|(i, &(s, a))| {
             let a = if i == 4 { self.ingame } else { a };
-            let s = if i == 8 && self.ingame { "Back to Game" } else { s };
+            let s = if i == 9 && self.ingame { "Back to Game" } else { s };
             (s.to_string(), a)
         }).collect()
     }
@@ -114,14 +126,39 @@ impl Menu {
                             1 => self.page = Page::Sound,
                             2 => { self.page = Page::Controls; self.ctl_cur = 0; self.binding = false; }
                             5 => { self.page = Page::View; self.view_cur = 0; }
-                            6 => return Action::ReadThis,
-                            7 => return Action::Scores,
+                            6 => {
+                                self.page = Page::Mods;
+                                self.mods = crate::modcfg::list();
+                                self.active_mods = crate::modcfg::selected_names();
+                                self.notice = if self.ingame { Some("Changes apply when you start a New Game.".to_string()) } else { None };
+                                self.mods_cur = self.mods.iter().position(|m| self.active_mods.contains(&m.name)).map_or(0, |p| p + 1);
+                            }
+                            7 => return Action::ReadThis,
+                            8 => return Action::Scores,
                             3 => { self.page = Page::Load; self.ls_cur = 0; }
                             4 => { self.page = Page::Save; self.ls_cur = 0; }
-                            8 => if self.ingame { return Action::Resume } else { self.page = Page::Title },
-                            9 => self.page = Page::ConfirmQuit,
+                            9 => if self.ingame { return Action::Resume } else { self.page = Page::Title },
+                            10 => self.page = Page::ConfirmQuit,
                             _ => {}
                         }
+                    }
+                }
+                Page::Mods => {
+                    let n = self.mods.len() + 1; // "Original game" + the mods
+                    if up { self.mods_cur = (self.mods_cur + n - 1) % n; self.sfx.push(snd::MOVEGUN1SND); }
+                    else if down { self.mods_cur = (self.mods_cur + 1) % n; self.sfx.push(snd::MOVEGUN1SND); }
+                    else if esc { self.page = Page::Main; }
+                    else if ok {
+                        self.sfx.push(snd::SHOOTSND);
+                        // row 0 turns everything off; the other rows switch one mod on or off (mods combine)
+                        if self.mods_cur == 0 { self.active_mods.clear(); }
+                        else {
+                            let name = self.mods[self.mods_cur - 1].name.clone();
+                            if let Some(p) = self.active_mods.iter().position(|n| *n == name) { self.active_mods.remove(p); } else { self.active_mods.push(name); }
+                        }
+                        self.notice = if self.ingame { Some("Changes apply when you start a New Game.".to_string()) } else { None };
+                        self.mod_request = Some(self.active_mods.clone());
+                        return Action::ModChosen;
                     }
                 }
                 Page::Skill => {
@@ -131,11 +168,15 @@ impl Menu {
                     else if ok { self.sfx.push(snd::SHOOTSND); return Action::NewGame(self.skill_cur); }
                 }
                 Page::Sound => {
-                    if up || down { self.sound_cur ^= 1; self.sfx.push(snd::MOVEGUN1SND); }
+                    if up { self.sound_cur = (self.sound_cur + 2) % 3; self.sfx.push(snd::MOVEGUN1SND); }
+                    else if down { self.sound_cur = (self.sound_cur + 1) % 3; self.sfx.push(snd::MOVEGUN1SND); }
                     else if esc { self.page = Page::Main; }
                     else if ok || matches!(k, Scancode::Left | Scancode::Right) {
-                        if self.sound_cur == 0 { self.sound_on = !self.sound_on; self.sfx.push(snd::SHOOTSND); return Action::Fx(self.sound_on); }
-                        else { self.music_on = !self.music_on; return Action::Music(self.music_on); }
+                        match self.sound_cur {
+                            0 => { self.sound_on = !self.sound_on; self.sfx.push(snd::SHOOTSND); return Action::Fx(self.sound_on); }
+                            1 => { self.music_on = !self.music_on; return Action::Music(self.music_on); }
+                            _ => { self.enhanced_sound = !self.enhanced_sound; self.sfx.push(snd::SHOOTSND); return Action::Enhanced(self.enhanced_sound); }
+                        }
                     }
                 }
                 Page::Controls => {
@@ -262,10 +303,11 @@ impl Menu {
             }
             Page::Sound => {
                 f.draw(s, 100, 40, "Sound Options", READHCOLOR);
-                window(s, 48, 60, 250, 4 * 13 - 7);
+                window(s, 48, 60, 250, 5 * 13 - 7);
                 let items = vec![
                     (format!("Sound Effects: {}", if self.sound_on { "On" } else { "Off" }), true),
                     (format!("Music: {}", if self.music_on { "On" } else { "Off" }), true),
+                    (format!("Sound quality: {}", if self.enhanced_sound { "Enhanced" } else { "Original" }), true),
                 ];
                 self.print_items(s, g, 48 + 36, 66, &items, self.sound_cur);
             }
@@ -329,6 +371,38 @@ impl Menu {
                 bar(s, bx, by, filled.max(2), 8, TEXTCOLOR);
                 outline(s, bx - 1, by - 1, bw + 1, 9, BORD2COLOR, DEACTIVE);
                 f.draw(s, 76, 152, "Left/Right changes", TEXTCOLOR);
+            }
+            Page::Mods => {
+                let small = g.font(0);
+                f.draw(s, 130, 36, "Mods", READHCOLOR);
+                const ROWS: usize = 7;
+                window(s, 30, 52, 260, ROWS as i32 * 13 + 10);
+                let n = self.mods.len() + 1;
+                let top = if self.mods_cur >= ROWS { self.mods_cur + 1 - ROWS } else { 0 };
+                let items: Vec<(String, bool)> = (top..n.min(top + ROWS)).map(|i| {
+                    let (name, title) = if i == 0 { (String::new(), "Original game".to_string()) } else { (self.mods[i - 1].name.clone(), self.mods[i - 1].title.clone()) };
+                    let on = if i == 0 { self.active_mods.is_empty() } else { self.active_mods.contains(&name) };
+                    (if on { format!("{}  (on)", title) } else { title }, true)
+                }).collect();
+                self.print_items(s, g, 70, 59, &items, self.mods_cur - top);
+                if top > 0 { f.draw(s, 270, 55, "^", TEXTCOLOR); }
+                if top + ROWS < n { f.draw(s, 270, 130, "v", TEXTCOLOR); }
+                // description of the highlighted mod, or the notice
+                let text = match &self.notice {
+                    Some(t) => t.clone(),
+                    None if self.mods_cur == 0 => "Turns every mod off: the game exactly as id Software made it. Enter on a mod switches it on or off, and mods can be combined.".to_string(),
+                    None => self.mods[self.mods_cur - 1].description.clone(),
+                };
+                let col = if self.notice.is_some() { READHCOLOR } else { TEXTCOLOR };
+                let mut line = String::new();
+                let mut y = 158;
+                for word in text.split_whitespace() {
+                    let next = if line.is_empty() { word.to_string() } else { format!("{} {}", line, word) };
+                    if small.measure(&next) > 250 && !line.is_empty() {
+                        small.draw(s, 34, y, &line, col); y += 9; line = word.to_string();
+                    } else { line = next; }
+                }
+                if !line.is_empty() { small.draw(s, 34, y, &line, col); }
             }
             Page::Title => {}
         }

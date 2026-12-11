@@ -1,0 +1,9 @@
+# Enemy randomizer: every enemy placed in the maps is swapped for a random type
+# (guard, officer, SS, mutant, dog). Positions, patrol routes and bosses stay as designed.
+title = "Enemy Randomizer"
+description = "Each new game reshuffles the enemies: guards, officers, SS and dogs swap places. Bosses stay put."
+
+randomizer = true
+randomizer_seed = 0         # 0 = new shuffle every new game; any other number = the same shuffle every time
+randomizer_dogs = true      # dogs may appear (on patrol routes only)
+randomizer_mutants = false  # mutants hit hard; enable for a harder run

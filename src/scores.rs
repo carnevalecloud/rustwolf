@@ -9,7 +9,7 @@ pub struct Score { pub name: String, pub score: i32, pub completed: i32 }
 
 pub struct HighScores { pub list: Vec<Score> }
 
-fn path() -> std::path::PathBuf { crate::save::dir().join("scores.dat") }
+fn path() -> std::path::PathBuf { crate::save::game_dir().join("scores.dat") }
 
 impl HighScores {
     pub fn load() -> Self {
@@ -29,7 +29,7 @@ impl HighScores {
     }
 
     pub fn save(&self) {
-        let _ = std::fs::create_dir_all(crate::save::dir());
+        let _ = std::fs::create_dir_all(crate::save::game_dir());
         let text: String = self.list.iter().map(|s| format!("{}\t{}\t{}\n", s.score, s.completed, s.name.replace(['\t', '\n'], " "))).collect();
         let _ = std::fs::write(path(), text);
     }

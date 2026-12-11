@@ -1,0 +1,12 @@
+# Hardcore: tougher enemies that hit harder, scarce supplies, and one life.
+# Uses the base game's data files; only the gameplay values below change.
+title = "Hardcore"
+description = "Enemies have 50% more health and hit 50% harder. Health and ammo pickups give half. One life, no extra lives."
+
+enemy_health_pct  = 150
+enemy_damage_pct  = 150
+health_pickup_pct = 50
+ammo_pickup_pct   = 50
+lives     = 0
+max_lives = 0
+start_ammo = 8
