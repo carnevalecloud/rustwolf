@@ -365,7 +365,8 @@ fn build(rng: &mut Rng, seed: u64, floor: usize, recovery: bool) -> Option<MapDa
                 g.rng.shuffle(&mut cands);
                 let mut found = None;
                 for q in cands {
-                    if g.o(q.0, q.1) != l as i16 || q == c2 { continue; }
+                    // The moving pushwall rewrites c1 and occupies c2; neither can hold the elevator pad.
+                    if g.o(q.0, q.1) != l as i16 || q == c1 || q == c2 { continue; }
                     for sx in [1, -1] {
                         let (wx, wy) = (q.0 + sx, q.1);
                         if g.o(wx, wy) >= 0 || g.o(wx+sx,wy)>=0 || !inside(wx, wy) || (wx, wy) == (o.px, o.py) { continue; }
@@ -816,6 +817,29 @@ fn build(rng: &mut Rng, seed: u64, floor: usize, recovery: bool) -> Option<MapDa
 
     // ---- validate
     if !g.valid(&door_list) { return None; }
+    // The gold door must actually gate the exit, not merely exist on the map.
+    if !secret_floor && g.reach(1)[ix(exit_stand.0,exit_stand.1)] {return None;}
+    // Pushwall geometry must allow access to every reward and the secret
+    // elevator after the wall moves two tiles. The stopped wall remains solid.
+    for (l,o) in &secrets {
+        let (dx,dy)=DIRS[o.d];
+        let first=(o.px+dx,o.py+dy);
+        let stop=(o.px+2*dx,o.py+2*dy);
+        let mut seen=vec![false;N*N];
+        let mut todo=vec![first];seen[ix(first.0,first.1)]=true;
+        while let Some((x,y))=todo.pop() {
+            for (vx,vy) in DIRS {
+                let q=(x+vx,y+vy);
+                if q==stop || g.o(q.0,q.1)!=*l as i16 {continue;}
+                let i=ix(q.0,q.1);
+                if !seen[i] && !g.block[i] {seen[i]=true;todo.push(q);}
+            }
+        }
+        for (x,y) in g.rooms[*l].r.cells() {
+            let i=ix(x,y);
+            if (g.p1[i]!=0 || g.p0[i]==AREA0) && !seen[i] {return None;}
+        }
+    }
     let name = if recovery { format!("Infinite {} (recovery)", floor+1) } else { format!("Infinite {}", floor + 1) };
     let (p0, p1) = (g.p0, g.p1);
     Some(MapData { name, width: N, height: N, planes: [p0, p1, vec![0; N * N]] })
