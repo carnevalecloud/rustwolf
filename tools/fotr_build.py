@@ -179,6 +179,119 @@ def build_lockdown():
     ]: L.obj(x,y,t)
     return L
 
+def build_barracks():
+    """E1M3: interconnected sleeping quarters, mess, store and command wing."""
+    L = Lvl()
+    # Arrival, main hall, three linked dormitories, northern offices,
+    # southern quarters, hidden cache, and locked command wing.
+    rooms = [
+        (5, 44, 8, 51, 8, 9),
+        (10, 46, 43, 49, 1, 2),
+        (12, 36, 19, 44, 17, 17),
+        (21, 36, 28, 44, 17, 17),
+        (30, 36, 38, 44, 12, 12),
+        (12, 25, 19, 34, 2, 1),
+        (21, 25, 28, 34, 8, 9),
+        (30, 25, 38, 34, 17, 17),
+        (12, 51, 19, 58, 17, 17),
+        (21, 51, 28, 58, 17, 17),
+        (30, 51, 38, 58, 1, 2),
+        (40, 36, 43, 42, 2, 1),
+        (45, 43, 55, 51, 1, 2),
+        (46, 32, 54, 41, 12, 12),
+    ]
+    for x0,y0,x1,y1,a,b in rooms: L.room(x0,y0,x1,y1,a,b)
+    for x0,y0,x1,y1,a,b in rooms: L.ring(x0,y0,x1,y1,a,b)
+    for x,y,v,lock in [
+        (9, 47, True, 0),
+        (15, 45, False, 0),
+        (24, 45, False, 0),
+        (34, 45, False, 0),
+        (20, 40, True, 0),
+        (29, 40, True, 0),
+        (15, 35, False, 0),
+        (24, 35, False, 0),
+        (34, 35, False, 2),
+        (15, 50, False, 0),
+        (24, 50, False, 0),
+        (34, 50, False, 0),
+        (44, 47, True, 1),
+        (50, 42, False, 0),
+    ]: L.door(x,y,v,lock)
+    L.wall(55,36,21)
+    # Secret opens east; the first two tiles of travel are empty.
+    L.wall(39,40,2)
+    L.obj(39,40,98)
+    for x,y,t in [
+        (6, 47, 20),
+        (7, 45, 47),
+        (7, 50, 49),
+        (12, 47, 108),
+        (40, 48, 110),
+        (28, 47, 180),
+        (13, 37, 45),
+        (18, 37, 45),
+        (13, 43, 45),
+        (18, 43, 45),
+        (16, 39, 111),
+        (17, 42, 44),
+        (14, 42, 49),
+        (22, 37, 45),
+        (27, 37, 45),
+        (22, 43, 45),
+        (27, 43, 45),
+        (25, 39, 111),
+        (23, 41, 144),
+        (26, 42, 47),
+        (31, 37, 25),
+        (37, 37, 25),
+        (35, 39, 118),
+        (32, 42, 108),
+        (36, 43, 49),
+        (13, 26, 47),
+        (18, 27, 48),
+        (15, 29, 111),
+        (17, 32, 49),
+        (22, 26, 52),
+        (27, 27, 53),
+        (25, 29, 134),
+        (23, 32, 49),
+        (31, 26, 25),
+        (37, 26, 25),
+        (34, 28, 129),
+        (32, 31, 116),
+        (36, 32, 43),
+        (31, 33, 48),
+        (13, 52, 45),
+        (18, 52, 45),
+        (15, 55, 109),
+        (17, 57, 47),
+        (22, 52, 45),
+        (27, 52, 45),
+        (25, 55, 145),
+        (23, 57, 49),
+        (31, 52, 58),
+        (37, 52, 58),
+        (34, 55, 109),
+        (32, 57, 49),
+        (36, 57, 50),
+        (42, 37, 52),
+        (42, 42, 53),
+        (43, 39, 54),
+        (43, 41, 48),
+        (47, 44, 25),
+        (53, 44, 25),
+        (48, 48, 126),
+        (53, 48, 146),
+        (54, 50, 49),
+        (47, 33, 25),
+        (53, 33, 25),
+        (49, 36, 117),
+        (53, 38, 200),
+        (47, 40, 48),
+    ]: L.obj(x,y,t)
+    return L
+
 def areas_and_validate(L):
     p0 = L.p0.copy()
     solid = (p0 < 90) & (~L.floor)
@@ -209,6 +322,9 @@ def finish(L):
     if L.p1[48, 41] == 98:
         closet = area[48, 43]; guard = area[48, 40]
         area[area == closet] = guard
+    if L.p1[40, 39] == 98:
+        closet = area[40, 40]; hall = area[40, 38]
+        area[area == closet] = hall
     out = L.p0.copy()
     for y in range(N):
         for x in range(N):
@@ -333,7 +449,7 @@ def write_maps(base_dir, out_dir, levels):
 
 def main():
     levels = []
-    for name, builder in [('Breakout', build_level), ('Lockdown', build_lockdown)]:
+    for name, builder in [('Breakout', build_level), ('Lockdown', build_lockdown), ('The Barracks', build_barracks)]:
         L = builder()
         p0, area = finish(L)
         missing, ok, have = reach_check(L, p0)
