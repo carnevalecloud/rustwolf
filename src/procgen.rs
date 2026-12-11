@@ -55,7 +55,7 @@ const THEMES: [Theme; 7] = [
     Theme { base: &[15], decor: &[14] },
 ];
 
-/// Splits the interior into rooms and halls: the biggest piece is always split next until there are enough rooms.
+/// Reserve a corridor spine and branching hallways before subdividing the wings into chambers.
 fn partition(rng: &mut Rng, floor: usize) -> Vec<Rect> {
     let spine = rng.range(25, 36);
     let mut done = vec![Rect { x0: spine, x1: spine + 2, y0: 1, y1: 62 }];
@@ -75,7 +75,7 @@ fn partition(rng: &mut Rng, floor: usize) -> Vec<Rect> {
         }
         open.push(Rect { x0, x1, y0, y1: 62 });
     }
-    let target = if floor == 8 { rng.range(25, 28) } else { rng.range(29, MAX_ROOMS as i32) } as usize;
+    let target = (if floor == 8 { rng.range(25, 28) } else { rng.range(29, MAX_ROOMS as i32) }) as usize;
     while !open.is_empty() {
         let i = (0..open.len()).max_by_key(|&i| open[i].w() * open[i].h()).unwrap();
         let r = open.swap_remove(i);
@@ -721,7 +721,7 @@ fn build(rng: &mut Rng, seed: u64, floor: usize, recovery: bool) -> Option<MapDa
         let pre = path[path.len() - 2];
         let rc = g.rooms[pre].r;
         let (bx, by) = ((rc.x0 + rc.x1) / 2, (rc.y0 + rc.y1) / 2);
-        if g.used[ix(bx, by)] || g.resv[ix(bx, by)] { return None; }
+        let (bx, by) = if g.used[ix(bx, by)] || g.resv[ix(bx, by)] || g.block[ix(bx, by)] { g.take_cell(pre)? } else { (bx,by) };
         g.put(bx, by, 214);
         g.must.push((bx, by, 1));
         for _ in 0..4 { if let Some((x, y)) = g.take_cell(pre) { let d = g.rng.below(4) as u16; g.put(x, y, 126 + d); } }
@@ -842,6 +842,20 @@ mod tests {
             assert!(rooms.iter().filter(|r| is_hall(**r)).count() >= 3);
             let mut used = [false; N*N];
             for r in rooms { for (x,y) in r.cells() { assert!(inside(x,y)); assert!(!used[ix(x,y)]); used[ix(x,y)]=true; } }
+        }
+    }
+
+    #[test]
+    fn generated_maps_include_long_walkable_corridors() {
+        for seed in 1..=20u64 {
+            let m = generate(seed, 2).unwrap();
+            let open = |x: usize, y: usize| {
+                let i=y*N+x;
+                m.planes[0][i]>=107 || m.planes[0][i]==106
+            };
+            assert!((1..=62).any(|a| (1..=23).any(|b|
+                (b..b+40).all(|t| open(a,t)) || (b..b+40).all(|t| open(t,a)))),
+                "seed {seed}: missing corridor spine");
         }
     }
 
