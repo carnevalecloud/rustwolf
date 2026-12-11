@@ -3,3 +3,6 @@
 *.keystore
 /data
 *.sav
+/mods/fotr/MAPHEAD.*
+/mods/fotr/GAMEMAPS.*
+/tools/__pycache__/
