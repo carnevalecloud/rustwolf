@@ -22,6 +22,7 @@ pub struct Renderer {
     /// Draw textured floors and ceilings (the Textured floors mod).
     pub textured: bool,
     pub remote_players: Vec<crate::multiplayer::Pose>,
+    pub network_client: bool,
     /// Floor page, ceiling page and the ceiling colour they were built for.
     flats: Option<(Box<Flat>, Box<Flat>, u8)>,
     /// The floors, ceilings and sky of places other than plain rooms, built when first needed.
@@ -75,7 +76,7 @@ impl Renderer {
     /// `classic`: the original's non-square pixels (1.2x taller than wide); otherwise square pixels.
     pub fn new(vw: usize, vh: usize, classic: bool) -> Self {
         let tables = if classic { Tables::classic(vw, vh) } else { Tables::new(vw, vh) };
-        Renderer { screen: vec![0; vw * vh], lut: vec![0; NSHADE * 256], lut_pal: [0; 256], light_mode: crate::light::MODE_OFF, textured: false, remote_players: Vec::new(), flats: None, outside: None, classic, vw, vh, tables, wallheight: vec![0; vw] }
+        Renderer { screen: vec![0; vw * vh], lut: vec![0; NSHADE * 256], lut_pal: [0; 256], light_mode: crate::light::MODE_OFF, textured: false, remote_players: Vec::new(), network_client: false, flats: None, outside: None, classic, vw, vh, tables, wallheight: vec![0; vw] }
     }
 
     /// Changes the 3D view size (rebuilds the projection tables).
@@ -168,7 +169,7 @@ impl Renderer {
         self.screen = screen;
         let grabbed = self.draw_sprites(lv, vs, viewx, viewy, vsin, vcos);
         if lv.dead { return; } // no pickups or weapon overlay after death
-        for i in grabbed { lv.get_bonus(i); }
+        if !self.network_client { for i in grabbed { lv.get_bonus(i); } }
         // player weapon (SimpleScaleShape: full view height, no wall occlusion)
         const WEAPONSCALE: [i32; 4] = [crate::states::spr::KNIFEREADY, crate::states::spr::PISTOLREADY, crate::states::spr::MACHINEGUNREADY, crate::states::spr::CHAINREADY];
         let shape = (WEAPONSCALE[lv.stats.weapon as usize] + lv.weapon_frame) as usize;
