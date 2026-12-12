@@ -136,6 +136,7 @@ pub fn run() -> Result<(), String> {
     };
     let mut level = load(mapnum)?;
     let mut network = multiplayer::Session::from_env()?;
+    let network_client = network.as_ref().is_some_and(|n| n.is_client());
     if std::env::var("WOLF_EXIT").is_ok() { level.exit = Some(game::Exit::Completed); level.time_count = 70 * 45; level.stats.kill_count = level.stats.kill_total; level.stats.treasure_count = 3; }
     println!("Map {}: {}", mapnum, level.map.name);
     if std::env::var("WOLF_DEBUG").is_ok() {
@@ -557,10 +558,9 @@ pub fn run() -> Result<(), String> {
                 }
             }
         } else {
-            level.move_doors();
-            level.move_pwalls();
+            if !network_client { level.move_doors(); level.move_pwalls(); }
             level.control_movement(&renderer.tables, turn, side, cy);
-            level.cmd_use(ctl.down(&k, Act::Use) || tf.use_);
+            if !network_client { level.cmd_use(ctl.down(&k, Act::Use) || tf.use_); }
             let manual_attack = ctl.down(&k, Act::Fire) || (events.mouse_state().left() && !click_held) || tf.fire;
             let autofire = modcfg::get().autofire;
             let touch_assist = ctl.aim_assist && (platform::MOBILE || touch.active);
@@ -580,8 +580,10 @@ pub fn run() -> Result<(), String> {
                 let best = level.stats.best_weapon as usize;
                 wk[(level.chosen_weapon as usize + 1) % (best + 1)] = true;
             }
-            level.player_weapon_tick_with_aim(attack, wk, touch_assist || autofire);
-            level.run_actors();
+            if !network_client {
+                level.player_weapon_tick_with_aim(attack, wk, touch_assist || autofire);
+                level.run_actors();
+            }
             if level.reached_floor && !level.dead {
                 level.reached_floor = false;
                 checkpoint = Some((level.serial, save::encode(&level)));
@@ -668,10 +670,11 @@ pub fn run() -> Result<(), String> {
             renderer.resize(lay.render_w * samples, lay.render_h * samples, lay.classic);
             renderer.light_mode = vset.lighting;
             renderer.textured = modcfg::get().textured_floors;
+            renderer.network_client = network_client;
             renderer.remote_players = network.as_mut().map(|net| net.tick(multiplayer::Pose {
                 map: mapnum as u32, x: level.player.x, y: level.player.y,
                 angle: level.player.angle.rem_euclid(360), alive: !level.dead,
-            })).unwrap_or_default();
+            }, &mut level)).unwrap_or_default();
             renderer.draw_frame(&mut level, &vswap, &palette);
             if vset.antialias { video::downsample2(&renderer.screen, renderer.vw, renderer.vh, &mut smooth); }
             if modcfg::get().minimap || level.cheat_map {
