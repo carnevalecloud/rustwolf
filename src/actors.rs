@@ -957,6 +957,19 @@ impl Level {
         }
     }
 
+    /// LAN prototype: resolve a remote pistol shot using the host's existing hit logic.
+    /// The remote player's inventory is maintained by the session, not the host Level.
+    pub(crate) fn network_pistol(&mut self, x:i32, y:i32, angle:i32) {
+        let old = std::mem::replace(&mut self.player, Player {
+            x, y, angle, tilex:x >> TILESHIFT, tiley:y >> TILESHIFT, area:0,
+        });
+        let weapon=self.stats.weapon;
+        self.stats.weapon=1;
+        self.gun_attack(true);
+        self.stats.weapon=weapon;
+        self.player=old;
+    }
+
     fn gun_attack(&mut self, live_aim: bool) {
         let (px, py) = (self.player.x, self.player.y);
         self.flash(px, py, 0.8, 7.0, 6);
