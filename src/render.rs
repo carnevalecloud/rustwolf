@@ -21,6 +21,7 @@ pub struct Renderer {
     pub light_mode: u8,
     /// Draw textured floors and ceilings (the Textured floors mod).
     pub textured: bool,
+    pub remote_players: Vec<crate::multiplayer::Pose>,
     /// Floor page, ceiling page and the ceiling colour they were built for.
     flats: Option<(Box<Flat>, Box<Flat>, u8)>,
     /// The floors, ceilings and sky of places other than plain rooms, built when first needed.
@@ -74,7 +75,7 @@ impl Renderer {
     /// `classic`: the original's non-square pixels (1.2x taller than wide); otherwise square pixels.
     pub fn new(vw: usize, vh: usize, classic: bool) -> Self {
         let tables = if classic { Tables::classic(vw, vh) } else { Tables::new(vw, vh) };
-        Renderer { screen: vec![0; vw * vh], lut: vec![0; NSHADE * 256], lut_pal: [0; 256], light_mode: crate::light::MODE_OFF, textured: false, flats: None, outside: None, classic, vw, vh, tables, wallheight: vec![0; vw] }
+        Renderer { screen: vec![0; vw * vh], lut: vec![0; NSHADE * 256], lut_pal: [0; 256], light_mode: crate::light::MODE_OFF, textured: false, remote_players: Vec::new(), flats: None, outside: None, classic, vw, vh, tables, wallheight: vec![0; vw] }
     }
 
     /// Changes the 3D view size (rebuilds the projection tables).
@@ -489,6 +490,21 @@ impl Renderer {
                 a.active = true; a.flags |= crate::actors::FL_VISIBLE; a.transx = nx; a.viewx = ovx; a.viewheight = (h as f32 / self.tables.vscale) as i32;
             }
             else { a.flags &= !crate::actors::FL_VISIBLE; }
+        }
+        // Remote avatars are visual-only and never enter the enemy actor simulation.
+        for p in &self.remote_players {
+            let (tx,ty)=(p.x >> TILESHIFT,p.y >> TILESHIFT);
+            if tx<0 || ty<0 || tx>=mw || ty>=mh {continue;}
+            let gx=p.x-viewx; let gy=p.y-viewy;
+            let nx=fixed_by_frac(gx,vcos)-fixed_by_frac(gy,vsin)-0x4000;
+            if nx<MINDIST {continue;}
+            let ny=fixed_by_frac(gy,vcos)+fixed_by_frac(gx,vsin);
+            let vx=centerx+(ny as i64*self.tables.scale as i64/nx as i64) as i32;
+            let height=self.tables.heightnumerator/(nx>>8).max(1);
+            if height==0 {continue;}
+            let viewangle=lv.player.angle+(((centerx-vx) as f32/self.tables.hscale) as i32)/8;
+            let facing=(viewangle-180-p.angle+22).rem_euclid(360)/45;
+            vis.push(Vis{viewx:vx,height,shape:50+facing as usize,wx:p.x as f32/TILEGLOBAL as f32,wy:p.y as f32/TILEGLOBAL as f32});
         }
         vis.sort_by_key(|v| v.height);
         for v in &vis {
