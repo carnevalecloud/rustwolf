@@ -30,6 +30,7 @@ mod gfxids;
 mod hud;
 mod inter;
 mod render;
+mod multiplayer;
 
 use sdl2::event::Event;
 use sdl2::mouse::MouseButton;
@@ -134,6 +135,7 @@ pub fn run() -> Result<(), String> {
         game::Level::new(maps.load_map(n).ok_or("no such map")?, n)
     };
     let mut level = load(mapnum)?;
+    let mut network = multiplayer::Session::from_env()?;
     if std::env::var("WOLF_EXIT").is_ok() { level.exit = Some(game::Exit::Completed); level.time_count = 70 * 45; level.stats.kill_count = level.stats.kill_total; level.stats.treasure_count = 3; }
     println!("Map {}: {}", mapnum, level.map.name);
     if std::env::var("WOLF_DEBUG").is_ok() {
@@ -192,7 +194,7 @@ pub fn run() -> Result<(), String> {
     };
     let mut music_for: Option<(u32, usize)> = None;
     let force_menu = std::env::var("WOLF_KEYS").is_ok();
-    let skip_menu = !force_menu && std::env::var("WOLF_SHOT").is_ok() || std::env::var("WOLF_NOMENU").is_ok() || modcfg::positional(2).is_some();
+    let skip_menu = network.is_some() || !force_menu && std::env::var("WOLF_SHOT").is_ok() || std::env::var("WOLF_NOMENU").is_ok() || modcfg::positional(2).is_some();
     let mut menu: Option<menu::Menu> = if skip_menu || gfx.is_none() { None } else { Some(menu::Menu::new(false, true, true, save::slot_names(), vset, ctl)) };
     let mut in_game = skip_menu;
     let debug = std::env::var("WOLF_DEBUG").is_ok();
@@ -666,6 +668,10 @@ pub fn run() -> Result<(), String> {
             renderer.resize(lay.render_w * samples, lay.render_h * samples, lay.classic);
             renderer.light_mode = vset.lighting;
             renderer.textured = modcfg::get().textured_floors;
+            renderer.remote_players = network.as_mut().map(|net| net.tick(multiplayer::Pose {
+                map: mapnum as u32, x: level.player.x, y: level.player.y,
+                angle: level.player.angle.rem_euclid(360), alive: !level.dead,
+            })).unwrap_or_default();
             renderer.draw_frame(&mut level, &vswap, &palette);
             if vset.antialias { video::downsample2(&renderer.screen, renderer.vw, renderer.vh, &mut smooth); }
             if modcfg::get().minimap || level.cheat_map {
