@@ -33,3 +33,21 @@ See [`PORTING.md`](PORTING.md) for status, settings, test hooks and the Android 
 
 Episode one of the shareware game is playable end to end. Not yet ported: the bosses of the later
 episodes, attract-mode demos, gamepad support.
+
+## Experimental LAN multiplayer (presence prototype)
+
+Both players must use identical game data, map and mod configuration. Start the host:
+
+```sh
+WOLF_HOST=0.0.0.0:27015 cargo run --release -- /path/to/game/data 0
+```
+
+Join from another machine (replace the address with the host LAN IP):
+
+```sh
+WOLF_JOIN=192.168.1.10:27015 cargo run --release -- /path/to/game/data 0
+```
+
+Allow UDP port 27015 on the host's local firewall if necessary. For same-machine testing use 127.0.0.1. This experimental transport supports up to eight players, including the host. Remote avatars use existing guard artwork. Players initially share the normal map spawn. Only position, facing, map number and alive state are replicated; enemies, doors, damage, pickups, level transitions and procedural seeds are independent. This is not yet playable co-op or deathmatch. No authentication, encryption or authoritative movement validation; use only on trusted LANs, not public internet. Menus and intermissions may temporarily interrupt presence updates. Android UI configuration is not implemented yet.
+
+Run packet unit tests with `cargo test --lib multiplayer`.
