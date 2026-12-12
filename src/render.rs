@@ -437,7 +437,7 @@ impl Renderer {
             let gy = ((s.tiley as i32) << TILESHIFT) + 0x8000 - viewy;
             let nx = fixed_by_frac(gx, vcos) - fixed_by_frac(gy, vsin) - 0x2000;
             let ny = fixed_by_frac(gy, vcos) + fixed_by_frac(gx, vsin);
-            if nx < TILEGLOBAL && ny > -TILEGLOBAL / 2 && ny < TILEGLOBAL / 2 && s.bonus.is_some() { grabbed.push(si); continue; }
+            if !self.network_client && nx < TILEGLOBAL && ny > -TILEGLOBAL / 2 && ny < TILEGLOBAL / 2 && s.bonus.is_some() { grabbed.push(si); continue; }
             if nx < MINDIST { continue; }
             let vx = centerx + (ny as i64 * self.tables.scale as i64 / nx as i64) as i32;
             let height = self.tables.heightnumerator / (nx >> 8).max(1);
