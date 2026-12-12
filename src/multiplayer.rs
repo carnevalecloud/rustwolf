@@ -2,8 +2,9 @@
 use std::{collections::HashMap, io::ErrorKind, net::{SocketAddr,UdpSocket}, time::{Duration,Instant}};
 const MAGIC: &[u8;4]=b"RW01";
 const LIMIT: usize=8;
-const WORLD_MAGIC: &[u8;4]=b"RW02";
+const WORLD_MAGIC: &[u8;4]=b"RW05";
 const BATCH: usize=48;
+const BONUSES:[crate::game::Bonus;15]=[crate::game::Bonus::Alpo,crate::game::Bonus::Key1,crate::game::Bonus::Key2,crate::game::Bonus::Food,crate::game::Bonus::FirstAid,crate::game::Bonus::Clip,crate::game::Bonus::MachineGun,crate::game::Bonus::ChainGun,crate::game::Bonus::Cross,crate::game::Bonus::Chalice,crate::game::Bonus::Bible,crate::game::Bonus::Crown,crate::game::Bonus::FullHeal,crate::game::Bonus::Gibs,crate::game::Bonus::Clip2];
 use crate::game::{Level,DoorAction,Blocker};
 fn world_packet(map:u32,kind:u8,start:usize,records:&[[i32;5]])->Vec<u8>{
     let mut b=Vec::with_capacity(13+records.len()*20);
@@ -35,10 +36,17 @@ fn apply_world(l:&mut Level,b:&[u8]){
             1=>{
                 if n(0)<0 || n(0) as usize>=crate::states::STATES.len() || n(1)<0 || n(2)<0 || n(1)>>16>=w || n(2)>>16>=h || !(0..=8).contains(&n(3)){continue;}
                 let Some(a)=l.actors.get_mut(idx) else{continue};
-                a.state=n(0);a.x=n(1);a.y=n(2);a.dir=n(3) as u8;a.removed=n(4)!=0;
+                if !(0..=511).contains(&n(4)){continue;}
+                a.state=n(0);a.x=n(1);a.y=n(2);a.dir=n(3) as u8;a.removed=n(4)&256!=0;a.flags=n(4) as u8;
                 a.tilex=a.x>>16;a.tiley=a.y>>16;
             }
-            2=>{if let Some(s)=l.statics.get_mut(idx){s.removed=n(0)!=0;}}
+            2=>{
+                if idx>=4096 || n(0)<0 || n(0)>1 || n(1)<0 || n(1)>1024 || n(2)<0 || n(2)>=w || n(3)<0 || n(3)>=h || n(4)< -1 || n(4)>=BONUSES.len() as i32{continue;}
+                let s=crate::game::Static{removed:n(0)!=0,shapenum:n(1) as usize,tilex:n(2) as usize,tiley:n(3) as usize,bonus:if n(4)<0{None}else{Some(BONUSES[n(4) as usize])}};
+                // Fill gaps with invisible placeholders if UDP batches arrive out of order.
+                if idx>=l.statics.len(){l.statics.resize(idx+1,crate::game::Static{removed:true,shapenum:0,tilex:0,tiley:0,bonus:None});}
+                l.statics[idx]=s;
+            }
             _=>return,
         }
     }
@@ -46,8 +54,8 @@ fn apply_world(l:&mut Level,b:&[u8]){
 fn world_packets(l:&Level)->Vec<Vec<u8>>{
     let mut out=Vec::new();
     let doors:Vec<_>=l.doors.iter().map(|d|[match d.action{DoorAction::Open=>0,DoorAction::Closed=>1,DoorAction::Opening=>2,DoorAction::Closing=>3},d.position,d.ticcount,0,0]).collect();
-    let actors:Vec<_>=l.actors.iter().map(|a|[a.state,a.x,a.y,a.dir as i32,a.removed as i32]).collect();
-    let statics:Vec<_>=l.statics.iter().map(|s|[s.removed as i32,0,0,0,0]).collect();
+    let actors:Vec<_>=l.actors.iter().map(|a|[a.state,a.x,a.y,a.dir as i32,a.flags as i32|((a.removed as i32)<<8)]).collect();
+    let statics:Vec<_>=l.statics.iter().map(|s|[s.removed as i32,s.shapenum as i32,s.tilex as i32,s.tiley as i32,s.bonus.and_then(|b|BONUSES.iter().position(|v|*v==b)).map_or(-1,|i|i as i32)]).collect();
     for (kind,rows) in [doors,actors,statics].into_iter().enumerate(){
         for (i,chunk) in rows.chunks(BATCH).enumerate(){out.push(world_packet(l.mapnum as u32,kind as u8,i*BATCH,chunk));}
     }
@@ -128,11 +136,12 @@ impl Session {
         self.peers.retain(|_,p|now.duration_since(p.seen)<TIMEOUT);
         self.remote.retain(|_,(_,seen)|now.duration_since(*seen)<TIMEOUT);
         let mut buf=[0;1200];
+        let mut world_received=false;
         for _ in 0..128 {
             match self.socket.recv_from(&mut buf){
                 Ok((n,addr))=>{
                     if n>=4 && &buf[..4]==WORLD_MAGIC {
-                        if self.host==Some(addr){apply_world(level,&buf[..n]);}
+                        if self.host==Some(addr){apply_world(level,&buf[..n]);world_received=true;}
                         continue;
                     }
                     if n==12 && &buf[..4]==AMMO_MAGIC{
@@ -173,6 +182,19 @@ impl Session {
                 }
                 Err(e) if e.kind()==ErrorKind::WouldBlock=>break,
                 Err(_)=>break,
+            }
+        }
+        if world_received {
+            // Rebuild client actor occupancy from the most recent received poses.
+            for x in 0..level.width(){for y in 0..level.height(){
+                if matches!(level.actorat[x][y],Blocker::Actor(_)){level.actorat[x][y]=Blocker::None;}
+            }}
+            for (i,a) in level.actors.iter().enumerate(){
+                if a.removed || a.flags & crate::actors::FL_SHOOTABLE==0{continue;}
+                let (x,y)=(a.x>>16,a.y>>16);
+                if x>=0&&y>=0&&x<level.width() as i32&&y<level.height() as i32&&level.actorat[x as usize][y as usize]==Blocker::None{
+                    level.actorat[x as usize][y as usize]=Blocker::Actor(i);
+                }
             }
         }
         if now.duration_since(self.last_send)>=Duration::from_millis(50){
