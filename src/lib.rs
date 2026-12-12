@@ -308,6 +308,7 @@ pub fn run() -> Result<(), String> {
         last_tick = now;
         tics = tics.min(6);
         level.tics = tics;
+        let mut net_buttons = 0u8;
 
         if let Some(mn) = menu.as_mut().filter(|_| overlay.is_none()) {
             let mut act = mn.update(tics, &pressed);
@@ -560,7 +561,9 @@ pub fn run() -> Result<(), String> {
         } else {
             if !network_client { level.move_doors(); level.move_pwalls(); }
             level.control_movement(&renderer.tables, turn, side, cy);
-            if !network_client { level.cmd_use(ctl.down(&k, Act::Use) || tf.use_); }
+            let use_down = ctl.down(&k, Act::Use) || tf.use_;
+            if !network_client { level.cmd_use(use_down); }
+            else if use_down { net_buttons |= 1; }
             let manual_attack = ctl.down(&k, Act::Fire) || (events.mouse_state().left() && !click_held) || tf.fire;
             let autofire = modcfg::get().autofire;
             let touch_assist = ctl.aim_assist && (platform::MOBILE || touch.active);
@@ -574,6 +577,7 @@ pub fn run() -> Result<(), String> {
             // Pistol and knife require a new press after their animation.
             if auto_attack && !level.attacking && !manual_attack { level.fire_held = false; }
             let attack = manual_attack || auto_attack;
+            if network_client && attack { net_buttons |= 2; }
             let mut wk = [Scancode::Num1, Scancode::Num2, Scancode::Num3, Scancode::Num4].map(|s| k.is_scancode_pressed(s));
             if tf.weapon_next {
                 // cycle to the next owned weapon (knife, pistol, machine gun, chain gun)
@@ -674,7 +678,7 @@ pub fn run() -> Result<(), String> {
             renderer.remote_players = network.as_mut().map(|net| net.tick(multiplayer::Pose {
                 map: mapnum as u32, x: level.player.x, y: level.player.y,
                 angle: level.player.angle.rem_euclid(360), alive: !level.dead,
-            }, &mut level)).unwrap_or_default();
+            }, &mut level, net_buttons)).unwrap_or_default();
             renderer.draw_frame(&mut level, &vswap, &palette);
             if vset.antialias { video::downsample2(&renderer.screen, renderer.vw, renderer.vh, &mut smooth); }
             if modcfg::get().minimap || level.cheat_map {
