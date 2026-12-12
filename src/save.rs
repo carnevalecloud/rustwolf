@@ -5,7 +5,9 @@ use crate::assets::Maps;
 use crate::game::*;
 use std::path::PathBuf;
 
-const MAGIC: &[u8; 4] = b"W3S1";
+const MAGIC: &[u8; 4] = b"W3S2";
+/// The first format: 64x64 maps only, with the tilemap's flags in the low byte.
+const MAGIC1: &[u8; 4] = b"W3S1";
 const NSLOTS: usize = 10;
 const CLASSES: [Class; 11] = [Class::Inert, Class::Guard, Class::Officer, Class::Ss, Class::Dog, Class::Boss, Class::Schabbs, Class::Fake, Class::MechaHitler, Class::Mutant, Class::Other];
 const ACTIONS: [DoorAction; 4] = [DoorAction::Open, DoorAction::Closed, DoorAction::Opening, DoorAction::Closing];
@@ -39,7 +41,8 @@ pub fn encode(l: &Level) -> Vec<u8> {
     let mut w = W(MAGIC.to_vec());
     w.i(l.mapnum as i32); w.i(l.difficulty as i32);
     for p in 0..2 { for &v in &l.map.planes[p] { w.i(v as i32); } }
-    for x in 0..MAPSIZE { for y in 0..MAPSIZE { w.i(l.tilemap[x][y] as i32); w.i(enc_blocker(l.actorat[x][y])); } }
+    w.i(l.width() as i32); w.i(l.height() as i32);
+    for x in 0..l.width() { for y in 0..l.height() { w.i(l.tilemap[x][y] as i32); w.i(enc_blocker(l.actorat[x][y])); } }
     w.i(l.doors.len() as i32);
     for d in &l.doors {
         w.i(d.tilex as i32); w.i(d.tiley as i32); w.b(d.vertical); w.i(d.lock as i32);
@@ -65,8 +68,11 @@ pub fn encode(l: &Level) -> Vec<u8> {
               l.chosen_weapon as i32, l.time_count, l.old_score, l.face_frame, l.face_count, l.anglefrac,
               l.pwall.state, l.pwall.pos, l.pwall.x as i32, l.pwall.y as i32, l.pwall.dir as i32] { w.i(v); }
     for b in [l.madenoise, l.godmode, l.dead, l.attacking, l.fire_held, l.use_held] { w.b(b); }
-    for r in &l.areaconnect { for &v in r { w.i(v); } }
+    let areas = l.areabyplayer.len();
+    for a in 0..areas { for &v in &l.areaconnect[a] { w.i(v); } }
     for &b in &l.areabyplayer { w.b(b); }
+    w.i(l.floor as i32); w.i(l.visited as i32);
+    for &k in &l.keyring { w.i(k as i32); }
     if crate::modcfg::get().infinite {
         w.0.extend_from_slice(&crate::modcfg::randomizer_seed().to_le_bytes());
         w.0.extend_from_slice(b"SEED");
@@ -75,7 +81,8 @@ pub fn encode(l: &Level) -> Vec<u8> {
 }
 
 pub fn decode(maps: &Maps, bytes: &[u8]) -> Result<Level, String> {
-    if bytes.len() < 4 || &bytes[..4] != MAGIC { return Err("not a saved game".into()); }
+    if bytes.len() < 4 || (&bytes[..4] != MAGIC && &bytes[..4] != MAGIC1) { return Err("not a saved game".into()); }
+    let old = &bytes[..4] == MAGIC1;
     let mut r = R(bytes, 4);
     // generated episodes keep their seed at the end of the file
     if bytes.len() >= 12 && &bytes[bytes.len() - 4..] == b"SEED" {
@@ -88,7 +95,14 @@ pub fn decode(maps: &Maps, bytes: &[u8]) -> Result<Level, String> {
     DIFFICULTY.store(diff as u32, std::sync::atomic::Ordering::Relaxed);
     let mut l = Level::new(maps.load_map(mapnum).ok_or("saved map missing")?, mapnum)?;
     for p in 0..2 { for i in 0..l.map.planes[p].len() { l.map.planes[p][i] = r.i()? as u16; } }
-    for x in 0..MAPSIZE { for y in 0..MAPSIZE { l.tilemap[x][y] = r.i()? as u8; l.actorat[x][y] = dec_blocker(r.i()?); } }
+    let (w, h) = if old { (MAPSIZE, MAPSIZE) } else { (r.u()?, r.u()?) };
+    if (w, h) != (l.width(), l.height()) { return Err("the save is for a different version of this map".into()); }
+    for x in 0..w { for y in 0..h {
+        let mut v = r.i()? as u16;
+        if old { v = (v & 0x3f) | ((v & 0xc0) << 8); }
+        l.tilemap[x][y] = v;
+        l.actorat[x][y] = dec_blocker(r.i()?);
+    } }
     let n = r.u()?;
     l.doors.clear();
     for _ in 0..n {
@@ -128,8 +142,14 @@ pub fn decode(maps: &Maps, bytes: &[u8]) -> Result<Level, String> {
     l.anglefrac = r.i()?;
     l.pwall.state = r.i()?; l.pwall.pos = r.i()?; l.pwall.x = r.u()?; l.pwall.y = r.u()?; l.pwall.dir = r.i()? as u8;
     l.madenoise = r.b()?; l.godmode = r.b()?; l.dead = r.b()?; l.attacking = r.b()?; l.fire_held = r.b()?; l.use_held = r.b()?;
-    for row in l.areaconnect.iter_mut() { for v in row.iter_mut() { *v = r.i()?; } }
+    let areas = l.areabyplayer.len();
+    for a in 0..areas { for v in l.areaconnect[a].iter_mut() { *v = r.i()?; } }
     for v in l.areabyplayer.iter_mut() { *v = r.b()?; }
+    if !old {
+        l.floor = r.u()?;
+        l.visited = r.i()? as u16;
+        for k in l.keyring.iter_mut() { *k = r.i()? as u8; }
+    }
     Ok(l)
 }
 

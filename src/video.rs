@@ -20,10 +20,12 @@ pub struct Settings {
     pub portrait_split: i32,
     /// Portrait screens: the picture fills the whole screen height, controls are drawn over it.
     pub portrait_fill: bool,
+    /// Render the 3D view at twice the resolution each way and average it down.
+    pub antialias: bool,
 }
 
 impl Default for Settings {
-    fn default() -> Self { Settings { view_size: 15, pixel_size: 0, widescreen: false, fullscreen: false, lighting: 0, portrait_split: 0, portrait_fill: false } }
+    fn default() -> Self { Settings { view_size: 15, pixel_size: 0, widescreen: false, fullscreen: false, lighting: 0, portrait_split: 0, portrait_fill: false, antialias: false } }
 }
 
 fn path() -> std::path::PathBuf { crate::save::dir().join("settings.txt") }
@@ -43,6 +45,7 @@ impl Settings {
                     "fullscreen" => s.fullscreen = v.trim() == "1",
                     "portrait_split" => if let Ok(n) = v.trim().parse::<i32>() { s.portrait_split = if n <= 0 { 0 } else { n.clamp(30, 100) }; },
                     "portrait_fill" => s.portrait_fill = v.trim() == "1",
+                    "antialias" => s.antialias = v.trim() == "1",
                     "lighting" => if let Ok(n) = v.trim().parse::<u8>() { s.lighting = n.min(2); },
                     _ => {}
                 }
@@ -53,8 +56,8 @@ impl Settings {
 
     pub fn save(&self) {
         let _ = std::fs::create_dir_all(crate::save::dir());
-        let _ = std::fs::write(path(), format!("view_size={}\npixel_size={}\nwidescreen={}\nfullscreen={}\nlighting={}\nportrait_split={}\nportrait_fill={}\n",
-            self.view_size, self.pixel_size, self.widescreen as i32, self.fullscreen as i32, self.lighting, self.portrait_split, self.portrait_fill as i32));
+        let _ = std::fs::write(path(), format!("view_size={}\npixel_size={}\nwidescreen={}\nfullscreen={}\nlighting={}\nportrait_split={}\nportrait_fill={}\nantialias={}\n",
+            self.view_size, self.pixel_size, self.widescreen as i32, self.fullscreen as i32, self.lighting, self.portrait_split, self.portrait_fill as i32, self.antialias as i32));
     }
 }
 
@@ -143,6 +146,50 @@ fn layout_box(out_w: i32, out_h: i32, s: &Settings) -> Layout {
     Layout { out_w, out_h, area, view, bar, ui, render_w, render_h, classic }
 }
 
+/// A line of text across the top of the picture, with a shadow so it reads on any background.
+pub fn draw_notice(out: &mut [u32], lay: &Layout, font: &crate::gfx::Font, text: &str, pal: &[u32; 256]) {
+    const CLEAR: u8 = 255;
+    const ROWS: usize = 24;
+    let mut line = vec![CLEAR; SCREEN_W * ROWS];
+    let x = (SCREEN_W as i32 - font.measure(text) as i32) / 2;
+    font.draw(&mut line, x + 1, 5, text, 0);
+    font.draw(&mut line, x, 4, text, 0x0f);
+    let u = lay.ui;
+    for y in 0..u.h * ROWS as i32 / SCREEN_H as i32 {
+        let sy = (y as i64 * SCREEN_H as i64 / u.h as i64) as usize;
+        for x in 0..u.w {
+            let c = line[sy * SCREEN_W + (x as i64 * SCREEN_W as i64 / u.w as i64) as usize];
+            let (ox, oy) = (u.x + x, u.y + y);
+            if c != CLEAR && ox >= 0 && ox < lay.out_w && oy >= 0 && oy < lay.out_h { out[(oy * lay.out_w + ox) as usize] = pal[c as usize]; }
+        }
+    }
+}
+
+/// Averages each 2x2 block of a `w` x `h` image (0xAARRGGBB) into one pixel of `dst`.
+pub fn downsample2(src: &[u32], w: usize, h: usize, dst: &mut Vec<u32>) {
+    let dw = w / 2;
+    dst.resize(dw * (h / 2), 0);
+    crate::par::rows(dst, dw, |first, band| for (i, out) in band.chunks_exact_mut(dw).enumerate() {
+        let y = first + i;
+        let (top, bottom) = src[y * 2 * w..(y * 2 + 2) * w].split_at(w);
+        for ((o, a), b) in out.iter_mut().zip(top.chunks_exact(2)).zip(bottom.chunks_exact(2)) {
+            let four = [a[0], a[1], b[0], b[1]];
+            // red and blue are summed together: a byte of headroom each holds four values
+            let rb = four.iter().map(|p| p & 0x00ff_00ff).sum::<u32>() + 0x0002_0002;
+            let g = four.iter().map(|p| p & 0x0000_ff00).sum::<u32>() + 0x0000_0200;
+            *o = 0xff00_0000 | ((rb >> 2) & 0x00ff_00ff) | ((g >> 2) & 0x0000_ff00);
+        }
+    });
+}
+
+/// Maps a mouse position in window coordinates to the 320x200 UI layer drawn at `ui` in the output
+/// (which has more pixels than the window on high-DPI screens). Points beside the layer fall outside 0..320.
+pub fn ui_point(mouse: (i32, i32), window: (u32, u32), output: (u32, u32), ui: Rect) -> (i32, i32) {
+    let to_output = |v: i32, win: u32, out: u32| (v as i64 * out as i64 / win.max(1) as i64) as i32;
+    let (x, y) = (to_output(mouse.0, window.0, output.0), to_output(mouse.1, window.1, output.1));
+    ((x - ui.x) * SCREEN_W as i32 / ui.w.max(1), (y - ui.y) * SCREEN_H as i32 / ui.h.max(1))
+}
+
 /// Nearest-neighbour blit of an indexed image into the output.
 fn blit_scaled(out: &mut [u32], out_w: i32, out_h: i32, src: &[u8], sw: usize, sh: usize, rect: Rect, pal: &[u32; 256]) {
     if rect.w <= 0 || rect.h <= 0 { return; }
@@ -154,26 +201,6 @@ fn blit_scaled(out: &mut [u32], out_w: i32, out_h: i32, src: &[u8], sw: usize, s
         for x in rect.x.max(0)..(rect.x + rect.w).min(out_w) {
             dst[x as usize] = pal[row[xmap[(x - rect.x) as usize]] as usize];
         }
-    }
-}
-
-/// Nearest-neighbour blit of a 32-bit image into the output.
-fn blit_scaled32(out: &mut [u32], out_w: i32, out_h: i32, src: &[u32], sw: usize, sh: usize, rect: Rect) {
-    if rect.w <= 0 || rect.h <= 0 { return; }
-    if rect.w as usize == sw && rect.h as usize == sh && rect.x >= 0 && rect.x + rect.w <= out_w {
-        for y in rect.y.max(0)..(rect.y + rect.h).min(out_h) {
-            let sy = (y - rect.y) as usize;
-            let o = y as usize * out_w as usize + rect.x as usize;
-            out[o..o + sw].copy_from_slice(&src[sy * sw..(sy + 1) * sw]);
-        }
-        return;
-    }
-    let xmap: Vec<usize> = (0..rect.w).map(|x| ((x as i64 * sw as i64 / rect.w as i64) as usize).min(sw - 1)).collect();
-    for y in rect.y.max(0)..(rect.y + rect.h).min(out_h) {
-        let sy = (((y - rect.y) as i64 * sh as i64 / rect.h as i64) as usize).min(sh - 1);
-        let row = &src[sy * sw..(sy + 1) * sw];
-        let dst = &mut out[y as usize * out_w as usize..(y as usize + 1) * out_w as usize];
-        for x in rect.x.max(0)..(rect.x + rect.w).min(out_w) { dst[x as usize] = row[xmap[(x - rect.x) as usize]]; }
     }
 }
 
@@ -189,14 +216,31 @@ fn extend_edges(out: &mut [u32], out_w: i32, rect: Rect, out_h: i32, clip: (i32,
 
 /// In-game picture: border colour, 3D view, status bar (rows 160..200 of the UI layer).
 pub fn compose_game(out: &mut [u32], lay: &Layout, view: &[u32], rw: usize, rh: usize, ui: &[u8], pal: &[u32; 256]) {
-    out.fill(pal[0]);
     let a = lay.area;
-    // border colour behind everything in the picture area
-    for y in 0..lay.out_h {
-        let row = &mut out[y as usize * lay.out_w as usize..(y as usize + 1) * lay.out_w as usize];
-        for x in a.x..(a.x + a.w) { row[x as usize] = pal[0x7f]; }
-    }
-    blit_scaled32(out, lay.out_w, lay.out_h, view, rw, rh, lay.view);
+    let (ow, v) = (lay.out_w as usize, lay.view);
+    // each row is written once: black outside the picture area, the border colour around the view, then the view
+    let xmap: Vec<usize> = (0..v.w.max(0)).map(|x| ((x as i64 * rw as i64 / v.w.max(1) as i64) as usize).min(rw - 1)).collect();
+    let inside = |x: i32| x.clamp(0, lay.out_w) as usize;
+    crate::par::rows(&mut out[..ow * lay.out_h as usize], ow, |first, band| {
+        for (i, row) in band.chunks_mut(ow).enumerate() {
+            let y = (first + i) as i32;
+            let (left, right) = (inside(v.x), inside(v.x + v.w));
+            let in_view = y >= v.y && y < v.y + v.h && left < right;
+            let (skip_from, skip_to) = if in_view { (left, right) } else { (ow, ow) };
+            for (x, p) in row.iter_mut().enumerate().filter(|(x, _)| *x < skip_from || *x >= skip_to) {
+                *p = if (x as i32) >= a.x && (x as i32) < a.x + a.w { pal[0x7f] } else { pal[0] };
+            }
+            if !in_view { continue; }
+            let sy = (((y - v.y) as i64 * rh as i64 / v.h as i64) as usize).min(rh - 1);
+            let src = &view[sy * rw..(sy + 1) * rw];
+            let first_x = (left as i32 - v.x) as usize;
+            if v.w as usize == rw {
+                row[left..right].copy_from_slice(&src[first_x..first_x + right - left]);
+            } else {
+                for (p, &sx) in row[left..right].iter_mut().zip(&xmap[first_x..]) { *p = src[sx]; }
+            }
+        }
+    });
     if let Some(b) = lay.bar {
         let bar = &ui[(SCREEN_H - 40) * SCREEN_W..];
         blit_scaled(out, lay.out_w, lay.out_h, bar, SCREEN_W, 40, b, pal);
@@ -209,4 +253,16 @@ pub fn compose_ui(out: &mut [u32], lay: &Layout, ui: &[u8], pal: &[u32; 256]) {
     out.fill(pal[0]);
     blit_scaled(out, lay.out_w, lay.out_h, ui, SCREEN_W, SCREEN_H, lay.ui, pal);
     extend_edges(out, lay.out_w, lay.ui, lay.out_h, (0, lay.out_w));
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn downsample_averages_each_channel() {
+        let mut out = Vec::new();
+        super::downsample2(&[0xffff_0000, 0xff00_ff00, 0xff00_00ff, 0xffff_ffff], 2, 2, &mut out);
+        assert_eq!(out, [0xff80_8080]);
+        super::downsample2(&[0xffff_ffff; 16], 4, 4, &mut out);
+        assert_eq!(out, [0xffff_ffff; 4]);
+    }
 }

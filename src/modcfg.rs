@@ -5,7 +5,7 @@
 //!
 //! Several mods can be on at once; their values are merged (percentages multiply, lives and starting ammo take the
 //! lowest value, on/off options are on if any mod turns them on, anything else takes the last mod's value).
-//! The mods that ship with the game (Hardcore, Minimap, Randomizer) are built into the program, so they work
+//! The mods that ship with the game (Hardcore, Minimap, Randomizer and others) are built into the program, so they work
 //! everywhere, including Android. A folder in `mods/` with the same name replaces a built-in mod. The Mods screen
 //! in the title menu switches mods at runtime and remembers the choice (`mod.txt`); `--mod` overrides it.
 use std::path::{Path, PathBuf};
@@ -13,12 +13,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 /// Mods that are part of the program: (name, mod.toml).
-const BUILTIN: [(&str, &str); 5] = [
+const BUILTIN: [(&str, &str); 7] = [
     ("hardcore", include_str!("../mods/hardcore/mod.toml")),
     ("minimap", include_str!("../mods/minimap/mod.toml")),
     ("randomizer", include_str!("../mods/randomizer/mod.toml")),
     ("infinite", include_str!("../mods/infinite/mod.toml")),
     ("autofire", include_str!("../mods/autofire/mod.toml")),
+    ("textures", include_str!("../mods/textures/mod.toml")),
+    ("episode1", include_str!("../mods/episode1/mod.toml")),
 ];
 
 /// Data files a mod folder can replace.
@@ -68,6 +70,10 @@ pub struct Mod {
     pub infinite_seed: u64,
     /// Automatically fire when an enemy is centered and unobstructed.
     pub autofire: bool,
+    /// Texture the floor and ceiling instead of filling them with one colour each.
+    pub textured_floors: bool,
+    /// Play episode 1 with the additions in `episode1.rs`.
+    pub episode1: bool,
 }
 
 impl Default for Mod {
@@ -75,7 +81,7 @@ impl Default for Mod {
         Mod { names: Vec::new(), name: String::new(), title: String::new(), description: String::new(), enemy_health_pct: 100, enemy_damage_pct: 100,
               health_pickup_pct: 100, ammo_pickup_pct: 100, lives: 3, max_lives: 9, start_ammo: 8,
               minimap: false, minimap_tiles: 21, minimap_enemies: false, minimap_reveal_all: false,
-              randomizer: false, randomizer_seed: 0, randomizer_dogs: true, randomizer_mutants: true, infinite: false, infinite_seed: 0, autofire: false }
+              randomizer: false, randomizer_seed: 0, randomizer_dogs: true, randomizer_mutants: true, infinite: false, infinite_seed: 0, autofire: false, textured_floors: false, episode1: false }
     }
 }
 
@@ -328,6 +334,8 @@ fn apply(m: &mut Mod, seen: &mut std::collections::HashSet<String>, k: &str, v: 
         "randomizer_seed" => m.randomizer_seed = v.parse().map_err(|_| format!("mod.toml: '{}' needs a whole number", k))?,
         "infinite" => m.infinite |= flag()?,
         "autofire" => m.autofire |= flag()?,
+        "textured_floors" => m.textured_floors |= flag()?,
+        "episode1" => m.episode1 |= flag()?,
         "infinite_seed" => m.infinite_seed = v.parse().map_err(|_| format!("mod.toml: '{}' needs a whole number", k))?,
         "randomizer_dogs" => m.randomizer_dogs = flag()?,
         "randomizer_mutants" => m.randomizer_mutants = flag()?,

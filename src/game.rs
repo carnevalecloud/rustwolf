@@ -1,6 +1,7 @@
 //! Level state, player, doors and static objects (ports of WL_GAME/WL_ACT1/WL_AGENT subsets).
 use crate::assets::MapData;
 use crate::fixed::*;
+use crate::grid::Grid;
 use crate::sounds::snd;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -14,7 +15,15 @@ pub const MAPSIZE: usize = 64;
 pub const AREATILE: u16 = 107;
 pub const AMBUSHTILE: u16 = 106;
 pub const OPENTICS: i32 = 300;
+/// Sound areas in one original map (a stitched world has that many for every map in it).
 pub const NUMAREAS: usize = 37;
+/// Tilemap bits above the wall or door number.
+pub const DOOR: u16 = 0x8000;
+/// A wall beside a door, which shows the door frame texture.
+pub const DOORSIDE: u16 = 0x4000;
+/// A moving push wall has both.
+pub const PUSHWALL: u16 = DOOR | DOORSIDE;
+pub const TILENUM: u16 = !PUSHWALL;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DoorAction { Open, Closed, Opening, Closing }
@@ -98,13 +107,16 @@ fn statinfo(i: usize) -> (bool, Option<Bonus>) {
 }
 pub const SPR_STAT_0: usize = 2;
 
+/// True if the object-plane value is scenery that cannot be walked through.
+pub fn blocks(object: u16) -> bool { (23..=70).contains(&object) && statinfo((object - 23) as usize).0 }
+
 pub struct Level {
     pub map: MapData,
     /// Immutable source layout; setup and pushwalls mutate the live map.
     pub restart_map: MapData,
-    pub tilemap: [[u8; MAPSIZE]; MAPSIZE],
-    pub actorat: [[Blocker; MAPSIZE]; MAPSIZE],
-    pub spotvis: [[bool; MAPSIZE]; MAPSIZE],
+    pub tilemap: Grid<u16>,
+    pub actorat: Grid<Blocker>,
+    pub spotvis: Grid<bool>,
     pub doors: Vec<Door>,
     pub statics: Vec<Static>,
     pub player: Player,
@@ -116,8 +128,8 @@ pub struct Level {
     pub serial: u32,
     pub actors: Vec<crate::actors::Actor>,
     pub rndindex: usize,
-    pub areaconnect: [[i32; NUMAREAS]; NUMAREAS],
-    pub areabyplayer: [bool; NUMAREAS],
+    pub areaconnect: Grid<i32>,
+    pub areabyplayer: Vec<bool>,
     pub madenoise: bool,
     pub thrustspeed: i32,
     pub difficulty: usize,
@@ -141,15 +153,30 @@ pub struct Level {
     pub use_held: bool,
     pub anglefrac: i32,
     pub mapnum: usize,
+    /// The floor of the episode the player is on: `mapnum`, except in a world of several floors.
+    pub floor: usize,
+    /// Keys held for each floor (`stats.keys` is the current floor's).
+    pub keyring: [u8; crate::world::FLOORS],
+    /// Floors the player has been on, one bit each.
+    pub visited: u16,
+    /// Set on first reaching a floor: the game takes a checkpoint.
+    pub reached_floor: bool,
+    /// Cheats that are not saved with the game: walking through walls, and the whole map on screen.
+    pub noclip: bool,
+    pub cheat_map: bool,
+    /// Something to tell the player, waiting to be put on screen.
+    pub message: Option<&'static str>,
 }
 
 impl Level {
     pub fn new(map: MapData, mapnum: usize) -> Result<Self, String> {
-        if map.width != 64 || map.height != 64 { return Err("Map not 64*64!".into()); }
+        let (w, h) = (map.width, map.height);
+        if w < MAPSIZE || h < MAPSIZE || map.planes[0].len() != w * h { return Err("Bad map size!".into()); }
+        let areas = map.planes[0].iter().map(|&t| (t + 1).saturating_sub(AREATILE) as usize).max().unwrap_or(0).max(NUMAREAS);
         let mut lv = Level {
-            tilemap: [[0; MAPSIZE]; MAPSIZE],
-            actorat: [[Blocker::None; MAPSIZE]; MAPSIZE],
-            spotvis: [[false; MAPSIZE]; MAPSIZE],
+            tilemap: Grid::new(w, h, 0),
+            actorat: Grid::new(w, h, Blocker::None),
+            spotvis: Grid::new(w, h, false),
             doors: Vec::new(),
             statics: Vec::new(),
             player: Player { area: 0, x: 0, y: 0, angle: 0, tilex: 0, tiley: 0 },
@@ -159,8 +186,8 @@ impl Level {
             serial: SERIAL.fetch_add(1, Ordering::Relaxed),
             actors: Vec::new(),
             rndindex: 0,
-            areaconnect: [[0; NUMAREAS]; NUMAREAS],
-            areabyplayer: [false; NUMAREAS],
+            areaconnect: Grid::new(areas, areas, 0),
+            areabyplayer: vec![false; areas],
             madenoise: false,
             thrustspeed: 0,
             difficulty: DIFFICULTY.load(Ordering::Relaxed) as usize,
@@ -185,16 +212,86 @@ impl Level {
             use_held: false,
             anglefrac: 0,
             mapnum,
+            floor: mapnum,
+            keyring: [0; crate::world::FLOORS],
+            visited: 0,
+            reached_floor: false,
+            noclip: false,
+            cheat_map: false,
+            message: None,
             restart_map: map.clone(),
             map,
         };
         lv.setup();
+        if !lv.map.floors.is_empty() {
+            lv.floor = lv.map.floors[lv.idx(lv.player.tilex as usize, lv.player.tiley as usize)] as usize;
+            lv.visited = 1 << lv.floor;
+        }
         lv.rebuild_lightmap();
         Ok(lv)
     }
 
     pub fn rebuild_lightmap(&mut self) {
         self.lightmap = crate::light::build_lightmap(&self.tilemap, &self.statics, SPR_STAT_0);
+        // daylight
+        for i in 0..self.restart_map.zones.len() {
+            if crate::world::zone::open_sky(self.restart_map.zones[i]) && !self.lightmap[i].is_nan() { self.lightmap[i] = 1.0; }
+        }
+    }
+
+    /// What tile (x, y) has for floor and ceiling (`world::zone`).
+    pub fn zone(&self, x: usize, y: usize) -> u8 {
+        if x >= self.width() || y >= self.height() { return 0; }
+        self.restart_map.zones.get(self.idx(x, y)).copied().unwrap_or(0)
+    }
+
+    /// Stands the player in the middle of a tile.
+    pub fn place(&mut self, x: usize, y: usize, angle: i32) {
+        let p = &mut self.player;
+        p.x = ((x as i32) << TILESHIFT) + TILEGLOBAL / 2;
+        p.y = ((y as i32) << TILESHIFT) + TILEGLOBAL / 2;
+        p.angle = angle;
+        p.tilex = x as i32;
+        p.tiley = y as i32;
+        self.entered_tile();
+    }
+
+    /// The switch of a lift in a world of several floors: down into the route that leads on from it.
+    fn ride_lift(&mut self, x: usize, y: usize) -> bool {
+        use crate::world::{LIFT_ARRIVAL, LIFT_SWITCH};
+        if self.map.floors.is_empty() { return false; }
+        let mark = self.restart_map.planes[2][self.idx(x, y)];
+        if mark < LIFT_SWITCH { return false; }
+        let Some(to) = self.restart_map.planes[2].iter().position(|&m| m == mark - LIFT_SWITCH + LIFT_ARRIVAL) else { return false };
+        let (tx, ty) = (to % self.width(), to / self.width());
+        // face away from the door the route starts with
+        let door = |x: usize, y: usize| self.tilemap[x][y] & DOOR != 0;
+        let angle = if door(tx - 1, ty) { 0 } else if door(tx, ty + 1) { 90 } else if door(tx + 1, ty) { 180 } else { 270 };
+        self.place(tx, ty, angle);
+        self.snd(snd::LEVELDONESND);
+        self.message = Some("The lift takes you to the way out");
+        true
+    }
+
+    /// Brings everything that depends on where the player stands up to date.
+    pub fn entered_tile(&mut self) {
+        self.change_floor();
+        self.player.area = self.player_area() as i32 - AREATILE as i32;
+        self.connect_areas();
+    }
+
+    /// Moves keys, music and the floor number along as the player walks from one floor to the next.
+    fn change_floor(&mut self) {
+        if self.map.floors.is_empty() { return; }
+        let floor = self.map.floors[self.idx(self.player.tilex as usize, self.player.tiley as usize)] as usize;
+        if floor == self.floor { return; }
+        self.keyring[self.floor] = self.stats.keys;
+        self.stats.keys = self.keyring[floor];
+        self.floor = floor;
+        if self.visited & (1 << floor) == 0 {
+            self.visited |= 1 << floor;
+            self.reached_floor = true;
+        }
     }
 
     /// Adds a short-lived dynamic light (position in 16.16 world units).
@@ -229,21 +326,26 @@ impl Level {
         (crate::sounds::LEFTTABLE[i] as i32, crate::sounds::RIGHTTABLE[i] as i32)
     }
 
-    fn at(&self, plane: usize, x: usize, y: usize) -> u16 { self.map.planes[plane][y * MAPSIZE + x] }
+    pub fn width(&self) -> usize { self.tilemap.width() }
+    pub fn height(&self) -> usize { self.tilemap.height() }
+    /// Position of tile (x, y) in a map plane or other row-by-row array.
+    pub fn idx(&self, x: usize, y: usize) -> usize { y * self.width() + x }
+
+    fn at(&self, plane: usize, x: usize, y: usize) -> u16 { self.map.planes[plane][self.idx(x, y)] }
 
     fn setup(&mut self) {
-        for y in 0..MAPSIZE {
-            for x in 0..MAPSIZE {
+        for y in 0..self.height() {
+            for x in 0..self.width() {
                 let t = self.at(0, x, y);
                 if t < AREATILE {
-                    self.tilemap[x][y] = t as u8;
+                    self.tilemap[x][y] = t;
                     self.actorat[x][y] = Blocker::Wall;
                 }
             }
         }
         // doors
-        for y in 0..MAPSIZE {
-            for x in 0..MAPSIZE {
+        for y in 0..self.height() {
+            for x in 0..self.width() {
                 let t = self.at(0, x, y);
                 if (90..=101).contains(&t) {
                     let vertical = t % 2 == 0;
@@ -253,15 +355,15 @@ impl Level {
             }
         }
         // player first (areas are needed by everything else)
-        for y in 0..MAPSIZE {
-            for x in 0..MAPSIZE {
+        for y in 0..self.height() {
+            for x in 0..self.width() {
                 let tile = self.at(1, x, y);
                 if (19..=22).contains(&tile) { self.spawn_player(x, y, (tile - 19) as i32); }
             }
         }
         // info plane
-        for y in 0..MAPSIZE {
-            for x in 0..MAPSIZE {
+        for y in 0..self.height() {
+            for x in 0..self.width() {
                 let tile = self.at(1, x, y);
                 match tile {
                     23..=70 => self.spawn_static(x, y, (tile - 23) as usize),
@@ -273,16 +375,17 @@ impl Level {
         }
         self.connect_areas();
         // ambush markers
-        for y in 0..MAPSIZE {
-            for x in 0..MAPSIZE {
+        for y in 0..self.height() {
+            for x in 0..self.width() {
                 if self.at(0, x, y) == AMBUSHTILE {
                     self.tilemap[x][y] = 0;
                     if self.actorat[x][y] == Blocker::Wall { self.actorat[x][y] = Blocker::None; }
                     let mut tile = AMBUSHTILE;
-                    let idx = y * MAPSIZE + x;
-                    for off in [1isize, -(MAPSIZE as isize), MAPSIZE as isize, -1] {
+                    let idx = self.idx(x, y);
+                    let w = self.width() as isize;
+                    for off in [1, -w, w, -1] {
                         let i = idx as isize + off;
-                        if i >= 0 && (i as usize) < MAPSIZE * MAPSIZE && self.map.planes[0][i as usize] >= AREATILE {
+                        if i >= 0 && (i as usize) < self.map.planes[0].len() && self.map.planes[0][i as usize] >= AREATILE {
                             tile = self.map.planes[0][i as usize];
                         }
                     }
@@ -296,16 +399,16 @@ impl Level {
         let n = self.doors.len();
         self.doors.push(Door { tilex: x, tiley: y, vertical, lock, action: DoorAction::Closed, ticcount: 0, position: 0 });
         self.actorat[x][y] = Blocker::Door(n);
-        self.tilemap[x][y] = n as u8 | 0x80;
-        let idx = y * MAPSIZE + x;
+        self.tilemap[x][y] = n as u16 | DOOR;
+        let idx = self.idx(x, y);
         if vertical {
             self.map.planes[0][idx] = self.map.planes[0][idx - 1];
-            self.tilemap[x][y - 1] |= 0x40;
-            self.tilemap[x][y + 1] |= 0x40;
+            self.tilemap[x][y - 1] |= DOORSIDE;
+            self.tilemap[x][y + 1] |= DOORSIDE;
         } else {
-            self.map.planes[0][idx] = self.map.planes[0][idx - MAPSIZE];
-            self.tilemap[x - 1][y] |= 0x40;
-            self.tilemap[x + 1][y] |= 0x40;
+            self.map.planes[0][idx] = self.map.planes[0][idx - self.width()];
+            self.tilemap[x - 1][y] |= DOORSIDE;
+            self.tilemap[x + 1][y] |= DOORSIDE;
         }
     }
 
@@ -325,7 +428,7 @@ impl Level {
         p.y = ((y as i32) << TILESHIFT) + TILEGLOBAL / 2;
         p.angle = (1 - dir) * 90;
         if p.angle < 0 { p.angle += ANGLES as i32; }
-        let idx = y * MAPSIZE + x;
+        let idx = self.idx(x, y);
         self.player.area = self.map.planes[0][idx] as i32 - AREATILE as i32;
     }
 
@@ -336,10 +439,12 @@ impl Level {
         let yl = (y - MINDIST) >> TILESHIFT;
         let xh = (x + MINDIST) >> TILESHIFT;
         let yh = (y + MINDIST) >> TILESHIFT;
+        // walking through walls stops only short of the edge of the map
+        if self.noclip { return xl >= 1 && yl >= 1 && xh < self.width() as i32 - 1 && yh < self.height() as i32 - 1; }
         // solid walls, doors and blocking statics
         for ty in yl..=yh {
             for tx in xl..=xh {
-                if tx < 0 || ty < 0 || tx >= MAPSIZE as i32 || ty >= MAPSIZE as i32 { return false; }
+                if tx < 0 || ty < 0 || tx >= self.width() as i32 || ty >= self.height() as i32 { return false; }
                 match self.actorat[tx as usize][ty as usize] {
                     Blocker::None | Blocker::Actor(_) => {}
                     _ => return false,
@@ -348,7 +453,7 @@ impl Level {
         }
         // live actors in the surrounding tiles
         let (xl, yl) = ((xl - 1).max(0), (yl - 1).max(0));
-        let (xh, yh) = ((xh + 1).min(MAPSIZE as i32 - 1), (yh + 1).min(MAPSIZE as i32 - 1));
+        let (xh, yh) = ((xh + 1).min(self.width() as i32 - 1), (yh + 1).min(self.height() as i32 - 1));
         for ty in yl..=yh {
             for tx in xl..=xh {
                 if let Blocker::Actor(k) = self.actorat[tx as usize][ty as usize] {
@@ -380,8 +485,8 @@ impl Level {
         self.clip_move(xmove, ymove);
         self.player.tilex = self.player.x >> TILESHIFT;
         self.player.tiley = self.player.y >> TILESHIFT;
-        self.player.area = self.player_area() as i32 - AREATILE as i32;
-        if self.at(1, self.player.tilex.clamp(0, 63) as usize, self.player.tiley.clamp(0, 63) as usize) == 99 { self.exit = Some(Exit::Victory); }
+        self.entered_tile();
+        if self.at(1, self.player.tilex.clamp(0, self.width() as i32 - 1) as usize, self.player.tiley.clamp(0, self.height() as i32 - 1) as usize) == 99 { self.exit = Some(Exit::Victory); }
     }
 
     /// ControlMovement: controlx/controly in the same units as the original (BASEMOVE*tics).
@@ -422,7 +527,7 @@ impl Level {
             else if p.angle < 3 * n / 8 { (p.tilex, p.tiley - 1) }
             else if p.angle < 5 * n / 8 { (p.tilex - 1, p.tiley) }
             else { (p.tilex, p.tiley + 1) };
-        if cx < 0 || cy < 0 || cx >= 64 || cy >= 64 { return; }
+        if cx < 0 || cy < 0 || cx >= self.width() as i32 || cy >= self.height() as i32 { return; }
         let dir: u8 = if p.angle < n / 8 || p.angle > 7 * n / 8 { 1 } else if p.angle < 3 * n / 8 { 0 } else if p.angle < 5 * n / 8 { 3 } else { 2 };
         let t = self.tilemap[cx as usize][cy as usize];
         if self.at(1, cx as usize, cy as usize) == 98 {
@@ -432,15 +537,16 @@ impl Level {
         let elevator_ok = dir == 1 || dir == 3;
         if !self.use_held && t == 21 && elevator_ok {
             self.use_held = true;
+            if self.ride_lift(cx as usize, cy as usize) { return; }
             self.tilemap[cx as usize][cy as usize] += 1; // flip the switch
             let here = self.at(0, self.player.tilex as usize, self.player.tiley as usize);
             self.exit = Some(if here == 107 { Exit::Secret } else { Exit::Completed });
             self.snd(snd::LEVELDONESND);
             return;
         }
-        if !self.use_held && t & 0x80 != 0 && t & 0xc0 != 0xc0 && ((t & 0x7f) as usize) < self.doors.len() {
+        if !self.use_held && t & DOOR != 0 && t & PUSHWALL != PUSHWALL && ((t & TILENUM) as usize) < self.doors.len() {
             self.use_held = true;
-            self.operate_door((t & 0x7f) as usize);
+            self.operate_door((t & TILENUM) as usize);
         } else if !self.use_held {
             self.use_held = true;
             self.snd(snd::DONOTHINGSND);
@@ -457,8 +563,9 @@ impl Level {
         self.tilemap[nx][ny] = old;
         self.stats.secret_count += 1;
         self.pwall = PushWall { state: 1, pos: 0, x, y, dir };
-        self.tilemap[x][y] |= 0xc0;
-        self.map.planes[1][y * MAPSIZE + x] = 0;
+        self.tilemap[x][y] |= PUSHWALL;
+        let i = self.idx(x, y);
+        self.map.planes[1][i] = 0;
         self.snd(snd::PUSHWALLSND);
     }
 
@@ -468,11 +575,12 @@ impl Level {
         self.pwall.state += self.tics;
         if self.pwall.state / 128 != oldblock {
             let (px, py) = (self.pwall.x, self.pwall.y);
-            let oldtile = self.tilemap[px][py] & 63;
+            let oldtile = self.tilemap[px][py] & TILENUM;
             self.tilemap[px][py] = 0;
             self.actorat[px][py] = Blocker::None;
             let area = self.player_area();
-            self.map.planes[0][py * MAPSIZE + px] = area;
+            let i = self.idx(px, py);
+            self.map.planes[0][i] = area;
             if self.pwall.state > 256 { self.pwall.state = 0; return; }
             let (mut x, mut y) = (px, py);
             let (ax, ay) = match self.pwall.dir {
@@ -486,13 +594,13 @@ impl Level {
             if self.actorat[ax][ay] != Blocker::None { self.pwall.state = 0; return; }
             self.actorat[ax][ay] = Blocker::Wall;
             self.tilemap[ax][ay] = oldtile;
-            self.tilemap[x][y] = oldtile | 0xc0;
+            self.tilemap[x][y] = oldtile | PUSHWALL;
         }
         self.pwall.pos = (self.pwall.state / 2) & 63;
     }
 
     fn player_area(&self) -> u16 {
-        let (x, y) = (self.player.tilex.clamp(0, 63) as usize, self.player.tiley.clamp(0, 63) as usize);
+        let (x, y) = (self.player.tilex.clamp(0, self.width() as i32 - 1) as usize, self.player.tiley.clamp(0, self.height() as i32 - 1) as usize);
         self.at(0, x, y)
     }
 
@@ -575,20 +683,20 @@ impl Level {
 
     fn door_sound(&mut self, d: usize, id: usize) {
         let (tx, ty) = (self.doors[d].tilex, self.doors[d].tiley);
-        let area = self.map.planes[0][ty * MAPSIZE + tx] as i32 - AREATILE as i32;
+        let area = self.map.planes[0][self.idx(tx, ty)] as i32 - AREATILE as i32;
         if self.area_by_player(area) { self.snd_tile(id, tx, ty); }
     }
 
     fn door_areas(&mut self, d: usize, delta: i32) {
         let door = &self.doors[d];
-        let idx = door.tiley * MAPSIZE + door.tilex;
+        let idx = self.idx(door.tilex, door.tiley);
         let (a1, a2) = if door.vertical {
             (self.map.planes[0][idx + 1], self.map.planes[0][idx - 1])
         } else {
-            (self.map.planes[0][idx - MAPSIZE], self.map.planes[0][idx + MAPSIZE])
+            (self.map.planes[0][idx - self.width()], self.map.planes[0][idx + self.width()])
         };
         let (a1, a2) = (a1 as i32 - AREATILE as i32, a2 as i32 - AREATILE as i32);
-        if a1 >= 0 && a2 >= 0 && (a1 as usize) < NUMAREAS && (a2 as usize) < NUMAREAS {
+        if a1 >= 0 && a2 >= 0 && (a1 as usize) < self.areabyplayer.len() && (a2 as usize) < self.areabyplayer.len() {
             self.areaconnect[a1 as usize][a2 as usize] += delta;
             self.areaconnect[a2 as usize][a1 as usize] += delta;
         }
@@ -654,7 +762,7 @@ impl Level {
             0x7d, 0x1d, 0x2d, 0x2d, 0xdd, 0xd7, 0x1d, 0x1d, 0x1d, 0x2d,
             0x1d, 0x1d, 0x1d, 0x1d, 0xdd, 0xdd, 0x7d, 0xdd, 0xdd, 0xdd,
         ];
-        CEIL[self.mapnum % 60]
+        CEIL[self.floor % 60]
     }
 }
 

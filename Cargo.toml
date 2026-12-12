@@ -13,3 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 sdl2 = "0.39.0"
+
+[profile.release]
+lto = true
+codegen-units = 1

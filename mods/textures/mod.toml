@@ -1,0 +1,6 @@
+# Textured floors and ceilings: flagstones underfoot, panels overhead in each level's own ceiling colour.
+# Everything else plays like the original game.
+title = "Textured floors"
+description = "Flagstone floors and panelled ceilings instead of flat colours."
+
+textured_floors = true

@@ -1,6 +1,7 @@
 mod actors;
 mod assets;
 mod audio;
+mod cheats;
 mod input;
 mod light;
 mod menu;
@@ -12,13 +13,18 @@ mod touch;
 mod save;
 mod text;
 mod video;
+mod world;
 mod scores;
 mod opl;
 mod sounds;
 mod rndtable;
 mod states;
 mod fixed;
+mod episode1;
+mod flats;
+mod par;
 mod game;
+mod grid;
 mod gfx;
 mod gfxids;
 mod hud;
@@ -26,6 +32,7 @@ mod inter;
 mod render;
 
 use sdl2::event::Event;
+use sdl2::mouse::MouseButton;
 use sdl2::keyboard::Scancode;
 use sdl2::pixels::PixelFormatEnum;
 use std::path::PathBuf;
@@ -57,6 +64,19 @@ fn make_palette(red: i32, white: i32) -> [u32; 256] {
         out[i] = 0xff00_0000 | e(c[0]) << 16 | e(c[1]) << 8 | e(c[2]);
     }
     out
+}
+
+/// Dying in a world of several floors goes back to the checkpoint, with the usual losses.
+fn revive(maps: &assets::Maps, dead: &game::Level, checkpoint: &[u8]) -> Result<game::Level, String> {
+    let mut lv = save::decode(maps, checkpoint)?;
+    lv.stats.lives = dead.stats.lives - 1;
+    lv.stats.health = 100;
+    lv.stats.ammo = modcfg::get().start_ammo;
+    lv.stats.weapon = 1;
+    lv.stats.best_weapon = 1;
+    lv.chosen_weapon = 1;
+    lv.damage_flash = 0;
+    Ok(lv)
 }
 
 /// Restart after dying: same map, original post-death inventory, score back to the level start.
@@ -125,6 +145,8 @@ pub fn run() -> Result<(), String> {
     let mut palette = make_palette(0, 0);
     let (mut shift_red, mut shift_white) = (0, 0);
     let mut dead_tics = 0;
+    // the world as it was on first reaching the latest floor, and the level it belongs to
+    let mut checkpoint: Option<(u32, Vec<u8>)> = None;
     let mut inter: Option<inter::Inter> = None;
 
     #[cfg(target_os = "android")]
@@ -139,6 +161,11 @@ pub fn run() -> Result<(), String> {
     let mut mouse_dx = 0i32;
     let mut touch = touch::Touch::new(platform::MOBILE || std::env::var("WOLF_TOUCH").is_ok());
     let mut rel_mouse = false;
+    // where the 320x200 menu screen was last drawn, to map the mouse onto it
+    let mut ui_rect = video::Rect::default();
+    let mut pointers: Vec<menu::Pointer> = Vec::new();
+    // the left button is still down from a click on a menu, so it must not fire the weapon
+    let mut click_held = false;
     let mut vset = video::Settings::load();
     if let Some(n) = std::env::var("WOLF_VIEWSIZE").ok().and_then(|s| s.parse().ok()) { vset.view_size = n; }
     if let Some(n) = std::env::var("WOLF_PIXEL").ok().and_then(|s| s.parse().ok()) { vset.pixel_size = n; }
@@ -187,8 +214,15 @@ pub fn run() -> Result<(), String> {
         _ => {}
     }
     let mut injected_at = u32::MAX;
+    let mut typed = cheats::Typed::default();
+    let mut cheat: Option<cheats::Cheat> = None;
+    // the message a cheat shows, and how many more tics it stays
+    let mut notice: (&str, i32) = ("", 0);
+    let mut mli_held = false;
     let mut renderer = render::Renderer::new(320, 160, true);
     let mut minimap = minimap::Minimap::new();
+    // the anti-aliased 3D view, scaled down from the renderer's
+    let mut smooth: Vec<u32> = Vec::new();
 
     let start = Instant::now();
     let mut last_tick = 0i64;
@@ -213,7 +247,30 @@ pub fn run() -> Result<(), String> {
             };
             match e {
                 Event::Quit { .. } => break 'main,
-                Event::MouseMotion { xrel, .. } => mouse_dx += xrel,
+                Event::MouseMotion { which, x, y, xrel, mousestate, .. } => {
+                    mouse_dx += xrel;
+                    // `u32::MAX`: made up by SDL from a touch, which `touch` already handles
+                    if which != u32::MAX && menu.is_some() {
+                        let (x, y) = video::ui_point((x, y), canvas.window().size(), canvas.output_size()?, ui_rect);
+                        pointers.push(menu::Pointer::Move { x, y, held: mousestate.left() });
+                    }
+                }
+                Event::MouseButtonDown { which, mouse_btn, x, y, .. } if which != u32::MAX && (menu.is_some() || overlay.is_some() || inter.is_some()) => {
+                    if mouse_btn == MouseButton::Left { click_held = true; }
+                    let (x, y) = video::ui_point((x, y), canvas.window().size(), canvas.output_size()?, ui_rect);
+                    // text screens and score tables take the buttons as Enter and Escape
+                    match mouse_btn {
+                        MouseButton::Left if overlay.is_some() => pressed.push(Scancode::Return),
+                        MouseButton::Right if overlay.is_some() => pressed.push(Scancode::Escape),
+                        MouseButton::Left => pointers.push(menu::Pointer::Click { x, y }),
+                        MouseButton::Right => pointers.push(menu::Pointer::Back),
+                        _ => {}
+                    }
+                }
+                Event::MouseWheel { which, y, .. } if which != u32::MAX && y != 0 && (menu.is_some() || overlay.is_some()) => {
+                    if overlay.is_some() { pressed.push(if y > 0 { Scancode::PageUp } else { Scancode::PageDown }); }
+                    else { pointers.push(menu::Pointer::Wheel(y)); }
+                }
                 Event::KeyDown { scancode: Some(Scancode::F11), repeat: false, .. }
                 | Event::KeyDown { scancode: Some(Scancode::Return), keymod: sdl2::keyboard::Mod::LALTMOD, repeat: false, .. } => {
                     vset.fullscreen = !vset.fullscreen;
@@ -232,6 +289,9 @@ pub fn run() -> Result<(), String> {
                 Event::KeyDown { scancode: Some(Scancode::LeftBracket), .. } if debug && mapnum > 0 => {
                     if let Ok(l) = load(mapnum - 1) { mapnum -= 1; level = l; }
                 }
+                Event::KeyDown { scancode: Some(sc), repeat: false, .. } if in_game => {
+                    if let Some(c) = menu::key_char(sc) { cheat = typed.push(c).or(cheat); }
+                }
                 _ => {}
             }
         }
@@ -247,8 +307,10 @@ pub fn run() -> Result<(), String> {
         level.tics = tics;
 
         if let Some(mn) = menu.as_mut().filter(|_| overlay.is_none()) {
-            let act = mn.update(tics, &pressed);
+            let mut act = mn.update(tics, &pressed);
             pressed.clear();
+            // one action a frame; any mouse input left over waits for the next
+            while act == menu::Action::None && !pointers.is_empty() { act = mn.pointer(pointers.remove(0)); }
             use menu::Action as A;
             match act {
                 A::Quit => break 'main,
@@ -259,7 +321,7 @@ pub fn run() -> Result<(), String> {
                     menu = None; music_for = None;
                 }
                 A::Load(slot) => match save::read_slot(&maps, slot) {
-                    Ok(l) => { mapnum = l.mapnum; level = l; inter = None; dead_tics = 0; in_game = true; menu = None; music_for = None; }
+                    Ok(l) => { mapnum = l.mapnum; checkpoint = Some((l.serial, save::encode(&l))); level = l; inter = None; dead_tics = 0; in_game = true; menu = None; music_for = None; }
                     Err(e) => eprintln!("load failed: {}", e),
                 },
                 A::NewGame(d) => {
@@ -324,6 +386,14 @@ pub fn run() -> Result<(), String> {
         if tf.menu && playing && gfx.is_some() {
             menu = Some(menu::Menu::new(true, audio.as_ref().map_or(true, |a| a.sound_on), audio.as_ref().map_or(true, |a| a.music_on), save::slot_names(), vset, ctl));
         }
+        let mli = [Scancode::M, Scancode::L, Scancode::I].iter().all(|&s| k.is_scancode_pressed(s));
+        if mli && !mli_held && playing { cheat = Some(cheats::Cheat::Mli); }
+        mli_held = mli;
+        if let Some(c) = cheat.take() {
+            if playing { notice = (cheats::apply(&mut level, c), 140); }
+        }
+        if let Some(m) = level.message.take() { notice = (m, 210); }
+        notice.1 = (notice.1 - tics).max(0);
         let run = ctl.down(&k, Act::Run);
         let mv = if run { 70 } else { 35 } * tics;
         let (mut turn, mut side, mut cy) = (0, 0, 0);
@@ -342,6 +412,8 @@ pub fn run() -> Result<(), String> {
             turn += (tf.look * 1700.0 * (ctl.sensitivity as f32 + 3.0) / 8.0) as i32;
         }
         mouse_dx = 0;
+        if !events.mouse_state().left() { click_held = false; }
+        if menu.is_none() { pointers.clear(); }
         if let Some(ov) = overlay.as_mut() {
             ov.tics += tics;
             let mut finish = false;
@@ -430,6 +502,12 @@ pub fn run() -> Result<(), String> {
             }
         } else if let Some(ex) = level.exit {
             if ex == game::Exit::Victory && gfx.is_some() {
+                if !level.map.floors.is_empty() {
+                    let (secs, k, sec, tr) = inter::Inter::new(0, level.time_count, (level.stats.kill_count, level.stats.kill_total),
+                        (level.stats.secret_count, level.stats.secret_total), (level.stats.treasure_count, level.stats.treasure_total)).ratios();
+                    ratios = [(0, k, sec, tr); 8];
+                    ratios[0].0 = secs;
+                }
                 overlay = Some(Overlay { kind: OverlayKind::Victory, tics: 0, post_game: true });
                 level.exit = None;
                 level.dead = false;
@@ -453,7 +531,12 @@ pub fn run() -> Result<(), String> {
                     overlay = Some(Overlay { kind: OverlayKind::Scores { edit: row.map(|r| (r, String::new())) }, tics: 0, post_game: true });
                     dead_tics = 0;
                 } else {
-                    match respawn(&maps, &level, mapnum) {
+                    let back = checkpoint.as_ref().filter(|c| c.0 == level.serial)
+                        .and_then(|c| revive(&maps, &level, &c.1).map_err(|e| eprintln!("checkpoint: {e}")).ok());
+                    if let Some(l) = back {
+                        checkpoint = checkpoint.map(|c| (l.serial, c.1));
+                        level = l; music_for = None;
+                    } else { match respawn(&maps, &level, mapnum) {
                         Ok((l,n)) => { level=l; mapnum=n; music_for=None; }
                         Err(e) => {
                             eprintln!("respawn failed: {e}");
@@ -467,6 +550,7 @@ pub fn run() -> Result<(), String> {
                             } else { break 'main; }
                         }
                     }
+                    }
                     dead_tics=0;
                 }
             }
@@ -475,7 +559,7 @@ pub fn run() -> Result<(), String> {
             level.move_pwalls();
             level.control_movement(&renderer.tables, turn, side, cy);
             level.cmd_use(ctl.down(&k, Act::Use) || tf.use_);
-            let manual_attack = ctl.down(&k, Act::Fire) || events.mouse_state().left() || tf.fire;
+            let manual_attack = ctl.down(&k, Act::Fire) || (events.mouse_state().left() && !click_held) || tf.fire;
             let autofire = modcfg::get().autofire;
             let touch_assist = ctl.aim_assist && (platform::MOBILE || touch.active);
             // Respect deliberate look gestures; assist only while the touch fire
@@ -496,6 +580,10 @@ pub fn run() -> Result<(), String> {
             }
             level.player_weapon_tick_with_aim(attack, wk, touch_assist || autofire);
             level.run_actors();
+            if level.reached_floor && !level.dead {
+                level.reached_floor = false;
+                checkpoint = Some((level.serial, save::encode(&level)));
+            }
             if level.dead { level.attacking=false; level.fire_held=false; level.weapon_frame=0; }
             level.update_lights(tics);
             if std::env::var("WOLF_FLASH").is_ok() { let (px, py) = (level.player.x, level.player.y); level.flash(px, py, 0.8, 7.0, 6); }
@@ -522,8 +610,8 @@ pub fn run() -> Result<(), String> {
                 let key = (u32::MAX, if mn.on_title() { 1 } else { 2 });
                 if music_for != Some(key) { a.play_music(if mn.on_title() { sounds::mus::NAZI_NOR_MUS } else { sounds::mus::WONDERIN_MUS }); music_for = Some(key); }
             } else if inter.is_none() && level.exit.is_none() {
-                let key = (level.serial, mapnum);
-                if music_for != Some(key) { a.play_music(song_for(mapnum)); music_for = Some(key); }
+                let key = (level.serial, level.floor);
+                if music_for != Some(key) { a.play_music(song_for(level.floor)); music_for = Some(key); }
             } else if inter.is_some() && music_for.map(|k| k.1) != Some(usize::MAX) {
                 a.play_music(sounds::mus::ENDLEVEL_MUS);
                 music_for = Some((0, usize::MAX));
@@ -561,6 +649,7 @@ pub fn run() -> Result<(), String> {
         }
         if touch.drag_ended { touch.drag_ended = false; vset.save(); }
         let lay = video::layout_safe(ow as i32, oh as i32, &vset, safe);
+        ui_rect = lay.ui;
         let game_view = menu.is_none() && overlay.is_none() && inter.is_none();
         if (ow, oh) != tex_size {
             tex = tc.create_texture_streaming(PixelFormatEnum::ARGB8888, ow, oh).map_err(|e| e.to_string())?;
@@ -573,12 +662,16 @@ pub fn run() -> Result<(), String> {
             touch.set_picture(bottom.max(lay.area.y + lay.area.h.min(oh as i32)), game_view && portrait && !vset.portrait_fill);
         }
         if game_view {
-            renderer.resize(lay.render_w, lay.render_h, lay.classic);
+            let samples = if vset.antialias { 2 } else { 1 };
+            renderer.resize(lay.render_w * samples, lay.render_h * samples, lay.classic);
             renderer.light_mode = vset.lighting;
+            renderer.textured = modcfg::get().textured_floors;
             renderer.draw_frame(&mut level, &vswap, &palette);
-            if modcfg::get().minimap {
+            if vset.antialias { video::downsample2(&renderer.screen, renderer.vw, renderer.vh, &mut smooth); }
+            if modcfg::get().minimap || level.cheat_map {
                 minimap.update(&level);
-                if minimap.visible { minimap.draw(&mut renderer.screen, renderer.vw, renderer.vh, &level); }
+                let screen = if vset.antialias { &mut smooth } else { &mut renderer.screen };
+                if minimap.visible || level.cheat_map { minimap.draw(screen, lay.render_w, lay.render_h, &level); }
             }
         }
         if let Some(g) = gfx.as_mut() {
@@ -591,13 +684,17 @@ pub fn run() -> Result<(), String> {
                 }
             } else if let Some(mn) = menu.as_mut() { mn.draw(&mut ui, g); } else { hud::draw_status(&mut ui, g, &level); }
         }
+        let frame: &[u32] = if vset.antialias { &smooth } else { &renderer.screen };
         if game_view && gfx.is_some() {
-            video::compose_game(&mut out_buf, &lay, &renderer.screen, renderer.vw, renderer.vh, &ui, &palette);
+            video::compose_game(&mut out_buf, &lay, frame, lay.render_w, lay.render_h, &ui, &palette);
         } else if game_view {
             // no graphics: just the 3D view
-            video::compose_game(&mut out_buf, &video::Layout { bar: None, ..lay }, &renderer.screen, renderer.vw, renderer.vh, &ui, &palette);
+            video::compose_game(&mut out_buf, &video::Layout { bar: None, ..lay }, frame, lay.render_w, lay.render_h, &ui, &palette);
         } else {
             video::compose_ui(&mut out_buf, &lay, &ui, &palette);
+        }
+        if game_view && notice.1 > 0 {
+            if let Some(g) = gfx.as_mut() { video::draw_notice(&mut out_buf, &lay, &g.font(0), notice.0, &palette); }
         }
         if touch.active { touch.draw(&mut out_buf, ow as i32, oh as i32, !game_view); }
         {
@@ -644,7 +741,7 @@ mod death_tests {
         let mut p0=vec![1u16;64*64]; let mut p1=vec![0u16;64*64];
         for y in 10..18 { for x in 10..18 {p0[y*64+x]=108;} }
         p1[12*64+12]=20; p1[13*64+12]=48;
-        let map=assets::MapData{name:"respawn test".into(),width:64,height:64,planes:[p0,p1,vec![0;64*64]]};
+        let map=assets::MapData{name:"respawn test".into(),width:64,height:64,planes:[p0,p1,vec![0;64*64]],zones:Vec::new(),floors:Vec::new()};
         let mut old=game::Level::new(map,3).unwrap();
         old.difficulty=2;old.stats.lives=2;old.old_score=100;old.stats.score=900;
         old.stats.ammo=0;old.stats.keys=3;old.attacking=true;

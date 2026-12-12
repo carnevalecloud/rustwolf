@@ -47,6 +47,10 @@ pub struct MapData {
     pub width: usize,
     pub height: usize,
     pub planes: [Vec<u16>; MAPPLANES],
+    /// What each tile's floor and ceiling are made of (`world::zone`); empty means all indoors.
+    pub zones: Vec<u8>,
+    /// Which floor of the episode each tile belongs to; empty when the map is a single floor.
+    pub floors: Vec<u8>,
 }
 
 pub struct Maps {
@@ -124,6 +128,15 @@ impl Maps {
         if crate::modcfg::get().infinite {
             return crate::procgen::generate(crate::modcfg::randomizer_seed(), n);
         }
+        // Episode 1 Revisited: the first map is the whole episode
+        if n == 0 && crate::modcfg::get().episode1 && self.count() >= crate::world::FLOORS {
+            return crate::world::build(self);
+        }
+        self.load_original(n)
+    }
+
+    /// A map as it is in the data files.
+    pub fn load_original(&self, n: usize) -> Option<MapData> {
         let pos = *self.offsets.get(n)?;
         if pos <= 0 { return None; }
         let h = &self.data[pos as usize..];
@@ -139,6 +152,6 @@ impl Maps {
             let rlew = carmack_expand(&src[2..], expanded);
             planes[p] = rlew_expand(&rlew[1..], self.rlewtag, width * height);
         }
-        Some(MapData { name, width, height, planes })
+        Some(MapData { name, width, height, planes, zones: Vec::new(), floors: Vec::new() })
     }
 }

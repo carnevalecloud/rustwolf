@@ -1,6 +1,8 @@
 //! Ray-casting renderer (port of WL_DRAW.C; the DDA replaces WL_DR_A.ASM).
 use crate::assets::Vswap;
 use crate::fixed::*;
+use crate::flats::{self, Flat};
+use crate::world::zone;
 use crate::game::*;
 
 pub const SCREEN_W: usize = 320;
@@ -17,6 +19,12 @@ pub struct Renderer {
     lut: Vec<u32>,
     lut_pal: [u32; 256],
     pub light_mode: u8,
+    /// Draw textured floors and ceilings (the Textured floors mod).
+    pub textured: bool,
+    /// Floor page, ceiling page and the ceiling colour they were built for.
+    flats: Option<(Box<Flat>, Box<Flat>, u8)>,
+    /// The floors, ceilings and sky of places other than plain rooms, built when first needed.
+    outside: Option<Scenery>,
     pub classic: bool,
     pub vw: usize,
     pub vh: usize,
@@ -24,6 +32,7 @@ pub struct Renderer {
     wallheight: Vec<i32>,
 }
 
+#[derive(Clone, Copy)]
 struct Hit {
     page: usize,
     texture: usize, // column index 0..63
@@ -34,12 +43,38 @@ struct Hit {
 }
 
 const NSHADE: usize = 64;
+/// Caves are darker than the rooms above.
+const CAVE_LIGHT: f32 = 0.6;
+
+struct Scenery { grass: Box<Flat>, dirt: Box<Flat>, rock: Box<Flat>, planks: Box<Flat>, beams: Box<Flat>, sky: Vec<u8> }
+
+/// The wall slice in one screen column: rows `y0..y1` (none by default).
+#[derive(Default)]
+struct Column<'a> {
+    texels: &'a [u8],
+    y0: i32,
+    y1: i32,
+    top: i32,
+    step: i64,
+    /// Start of the column's brightness level in the colour table.
+    lut: usize,
+}
+
+impl Column<'_> {
+    /// The wall's colour on row `y`, if the wall covers it.
+    #[inline]
+    fn pixel(&self, y: i32, lut: &[u32]) -> Option<u32> {
+        if y < self.y0 || y >= self.y1 { return None; }
+        let texel = (((y - self.top) as i64 * self.step) >> 16) as usize;
+        Some(lut[self.lut + self.texels[texel.min(63)] as usize])
+    }
+}
 
 impl Renderer {
     /// `classic`: the original's non-square pixels (1.2x taller than wide); otherwise square pixels.
     pub fn new(vw: usize, vh: usize, classic: bool) -> Self {
         let tables = if classic { Tables::classic(vw, vh) } else { Tables::new(vw, vh) };
-        Renderer { screen: vec![0; vw * vh], lut: vec![0; NSHADE * 256], lut_pal: [0; 256], light_mode: crate::light::MODE_OFF, classic, vw, vh, tables, wallheight: vec![0; vw] }
+        Renderer { screen: vec![0; vw * vh], lut: vec![0; NSHADE * 256], lut_pal: [0; 256], light_mode: crate::light::MODE_OFF, textured: false, flats: None, outside: None, classic, vw, vh, tables, wallheight: vec![0; vw] }
     }
 
     /// Changes the 3D view size (rebuilds the projection tables).
@@ -72,7 +107,8 @@ impl Renderer {
 
     /// Shade level (0..NSHADE) for a surface in tile (tx,ty) at distance `d` tiles.
     fn level_for(&self, lv: &Level, wx: f32, wy: f32, d: f32) -> usize {
-        let b = crate::light::brightness(self.light_mode, &lv.lightmap, &lv.dyn_lights, wx, wy, d);
+        let mut b = crate::light::brightness(self.light_mode, &lv.lightmap, lv.width(), &lv.dyn_lights, wx, wy, d);
+        if lv.zone(wx as usize, wy as usize) == zone::CAVE { b *= CAVE_LIGHT; }
         ((b * (NSHADE - 1) as f32 + 0.5) as usize).min(NSHADE - 1)
     }
 
@@ -87,35 +123,48 @@ impl Renderer {
         let viewy = p.y + fixed_by_frac(FOCALLENGTH, vsin);
         let midangle = p.angle * (FINEANGLES / ANGLES) as i32;
 
-        // ceiling and floor
-        let ceil = lv.ceiling_color();
         let (vw, vh) = (self.vw, self.vh);
         let (ptx, pty) = (p.x as f32 / TILEGLOBAL as f32, p.y as f32 / TILEGLOBAL as f32);
-        let (fx, fy) = (vcos as f32 / TILEGLOBAL as f32, -(vsin as f32) / TILEGLOBAL as f32);
-        for y in 0..vh {
-            let c = if y < vh / 2 { ceil } else { 0x19 };
-            // distance along the view direction at which this row meets the wall base
-            let r = ((y as f32 + 0.5) - vh as f32 / 2.0).abs().max(0.5);
-            let d = (self.tables.heightnumerator as f32 / (8.0 * r)) / 256.0;
-            let (wx, wy) = (ptx + fx * d, pty + fy * d);
-            let lvl = self.level_for(lv, wx, wy, d);
-            let px = self.lut[lvl * 256 + c as usize];
-            self.screen[y * vw..(y + 1) * vw].fill(px);
-        }
-        lv.spotvis = [[false; MAPSIZE]; MAPSIZE];
+        lv.spotvis.fill(false);
 
+        // cast every column first, then paint walls, floor and ceiling in one pass over the rows
+        let mut columns = Vec::with_capacity(vw);
+        // wide views have several columns to each of the caster's angle steps: cast each angle once
+        let mut last: Option<(i32, Hit)> = None;
         for pixx in 0..vw {
             let mut a = midangle + self.tables.pixelangle[pixx];
             if a < 0 { a += FINEANGLES as i32; }
             if a >= FINEANGLES as i32 { a -= FINEANGLES as i32; }
-            let hit = self.cast(lv, doorwall, viewx, viewy, vsin, vcos, a);
+            let hit = match last {
+                Some((angle, hit)) if angle == a => hit,
+                _ => self.cast(lv, doorwall, viewx, viewy, vsin, vcos, a),
+            };
+            last = Some((a, hit));
             self.wallheight[pixx] = hit.height;
             let lvl = if hit.height > 0 {
                 let d = (self.tables.heightnumerator / hit.height.max(1)) as f32 / 256.0;
                 self.level_for(lv, hit.wx, hit.wy, d)
             } else { NSHADE - 1 };
-            self.draw_wall_column(vs, pixx, &hit, lvl);
+            columns.push(self.wall_column(vs, &hit, lvl));
         }
+        if self.textured {
+            let color = lv.ceiling_color();
+            let pages = self.flats.take().filter(|f| f.2 == color);
+            self.flats = Some(pages.unwrap_or_else(|| (flats::floor(), flats::ceiling(color), color)));
+        }
+        let zones: &[u8] = &lv.restart_map.zones;
+        if !zones.is_empty() && self.outside.is_none() {
+            self.outside = Some(Scenery { grass: flats::grass(), dirt: flats::dirt(), rock: flats::rock(), planks: flats::planks(), beams: flats::beams(), sky: flats::sky() });
+        }
+        let mut screen = std::mem::take(&mut self.screen);
+        let this = &*self;
+        let level = &*lv;
+        if this.textured {
+            this.draw_textured(&mut screen, level, &columns, viewx, viewy, vsin, vcos, midangle);
+        } else {
+            this.draw_flat_colors(&mut screen, level, &columns, vsin, vcos);
+        }
+        self.screen = screen;
         let grabbed = self.draw_sprites(lv, vs, viewx, viewy, vsin, vcos);
         if lv.dead { return; } // no pickups or weapon overlay after death
         for i in grabbed { lv.get_bonus(i); }
@@ -123,10 +172,105 @@ impl Renderer {
         const WEAPONSCALE: [i32; 4] = [crate::states::spr::KNIFEREADY, crate::states::spr::PISTOLREADY, crate::states::spr::MACHINEGUNREADY, crate::states::spr::CHAINREADY];
         let shape = (WEAPONSCALE[lv.stats.weapon as usize] + lv.weapon_frame) as usize;
         let wlvl = {
-            let b = crate::light::brightness(self.light_mode, &lv.lightmap, &lv.dyn_lights, ptx, pty, 0.0).max(0.6);
+            let b = crate::light::brightness(self.light_mode, &lv.lightmap, lv.width(), &lv.dyn_lights, ptx, pty, 0.0).max(0.6);
             ((b * (NSHADE - 1) as f32) as usize).min(NSHADE - 1)
         };
         self.scale_shape_px(vs, vw as i32 / 2, shape, vh as i32 + 1, None, if self.light_mode == crate::light::MODE_OFF { NSHADE - 1 } else { wlvl });
+    }
+
+    /// Distance along the view direction (in tiles) at which screen row `y` meets the floor or ceiling.
+    fn row_distance(&self, y: usize) -> f32 {
+        let r = ((y as f32 + 0.5) - self.vh as f32 / 2.0).abs().max(0.5);
+        (self.tables.heightnumerator as f32 / (8.0 * r)) / 256.0
+    }
+
+    /// The original look: one colour each for ceiling and floor, lit per row, around the walls.
+    fn draw_flat_colors(&self, screen: &mut [u32], lv: &Level, columns: &[Column], vsin: i32, vcos: i32) {
+        let ceil = lv.ceiling_color();
+        let (vw, vh) = (self.vw, self.vh);
+        let (ptx, pty) = (lv.player.x as f32 / TILEGLOBAL as f32, lv.player.y as f32 / TILEGLOBAL as f32);
+        let (fx, fy) = (vcos as f32 / TILEGLOBAL as f32, -(vsin as f32) / TILEGLOBAL as f32);
+        crate::par::rows(screen, vw, |first, band| {
+            for (i, row) in band.chunks_mut(vw).enumerate() {
+                let y = first + i;
+                let c = if y < vh / 2 { ceil } else { flats::FLOOR_COLOR };
+                let d = self.row_distance(y);
+                let (wx, wy) = (ptx + fx * d, pty + fy * d);
+                let px = self.lut[self.level_for(lv, wx, wy, d) * 256 + c as usize];
+                for (out, col) in row.iter_mut().zip(columns) {
+                    *out = col.pixel(y as i32, &self.lut).unwrap_or(px);
+                }
+            }
+        });
+    }
+
+    /// Walls and floor casting. A row is at one distance, so the world point moves in a straight line across it; the
+    /// column angles are the wall caster's, which keeps the texture fixed to the walls as the view turns.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_textured(&self, screen: &mut [u32], lv: &Level, columns: &[Column], viewx: i32, viewy: i32, vsin: i32, vcos: i32, midangle: i32) {
+        /// Pixels that share one light sample.
+        const SPAN: usize = 8;
+        let Some((floor, ceil, _)) = &self.flats else { return };
+        let (fx, fy) = (vcos as f32 / TILEGLOBAL as f32, -(vsin as f32) / TILEGLOBAL as f32);
+        let (ox, oy) = (viewx as f32 / TILEGLOBAL as f32, viewy as f32 / TILEGLOBAL as f32);
+        let step = std::f32::consts::TAU / FINEANGLES as f32;
+        // each column's ray, per tile of forward distance
+        let rays: Vec<(f32, f32)> = self.tables.pixelangle[..self.vw].iter().map(|&a| {
+            let t = (a as f32 * step).tan();
+            (fx + fy * t, fy - fx * t)
+        }).collect();
+        // zones are only looked up on maps that have them
+        let zones: &[u8] = &lv.restart_map.zones;
+        let outside = self.outside.as_ref().filter(|_| !zones.is_empty());
+        let (mw, mh) = (lv.width(), lv.height());
+        // each column's place in the sky panorama, which goes round four times in a full turn
+        let sky_x: Vec<usize> = match outside {
+            Some(_) => self.tables.pixelangle[..self.vw].iter().map(|&a| {
+                let turned = (FINEANGLES as i32 - (midangle + a)).rem_euclid(FINEANGLES as i32) as usize;
+                turned * flats::SKY_W * 4 / FINEANGLES % flats::SKY_W
+            }).collect(),
+            None => Vec::new(),
+        };
+        let daylight = &self.lut[(NSHADE - 1) * 256..NSHADE * 256];
+        crate::par::rows(screen, self.vw, |first, band| {
+            for (i, row) in band.chunks_mut(self.vw).enumerate() {
+                let y = first + i;
+                let ceiling_row = y < self.vh / 2;
+                let sky_row = (y * flats::SKY_H / (self.vh / 2).max(1)).min(flats::SKY_H - 1) * flats::SKY_W;
+                let page = if y < self.vh / 2 { ceil } else { floor };
+                let d = self.row_distance(y);
+                for (n, ((out, span), cols)) in row.chunks_mut(SPAN).zip(rays.chunks(SPAN)).zip(columns.chunks(SPAN)).enumerate() {
+                    // the light is only looked up if some of the floor shows
+                    let mut lut: Option<&[u32]> = None;
+                    for (k, ((out, &(rx, ry)), col)) in out.iter_mut().zip(span).zip(cols).enumerate() {
+                        *out = col.pixel(y as i32, &self.lut).unwrap_or_else(|| {
+                            let mut page = page;
+                            if let Some(scenery) = outside {
+                                let (tx, ty) = ((ox + rx * d) as usize, (oy + ry * d) as usize);
+                                let here = if tx < mw && ty < mh { zones[ty * mw + tx] } else { zone::INSIDE };
+                                match (here, ceiling_row) {
+                                    (zone::GRASS | zone::PAVED, true) => return daylight[scenery.sky[sky_row + sky_x[n * SPAN + k]] as usize],
+                                    (zone::GRASS, false) => page = &scenery.grass,
+                                    (zone::CAVE, true) => page = &scenery.rock,
+                                    (zone::CAVE, false) => page = &scenery.dirt,
+                                    (zone::HALL, true) => page = &scenery.beams,
+                                    (zone::HALL, false) => page = &scenery.planks,
+                                    _ => {}
+                                }
+                            }
+                            let lut = *lut.get_or_insert_with(|| {
+                                let (mx, my) = span[span.len() / 2];
+                                let lvl = self.level_for(lv, ox + mx * d, oy + my * d, d);
+                                &self.lut[lvl * 256..lvl * 256 + 256]
+                            });
+                            let u = ((ox + rx * d) * flats::SIZE as f32) as i32 as usize & (flats::SIZE - 1);
+                            let v = ((oy + ry * d) * flats::SIZE as f32) as i32 as usize & (flats::SIZE - 1);
+                            lut[page[u * flats::SIZE + v] as usize]
+                        });
+                    }
+                }
+            }
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -172,23 +316,23 @@ impl Renderer {
             let xinttile = xintercept >> TILESHIFT;
             let vertical_first = if ytilestep == -1 { yinttile > ytile } else { yinttile < ytile };
             if vertical_first {
-                if xtile < 0 || xtile >= 64 || yinttile < 0 || yinttile >= 64 { return Hit { page: 0, texture: 0, height: 0, wx: 0.0, wy: 0.0 }; }
+                if xtile < 0 || xtile >= lv.width() as i32 || yinttile < 0 || yinttile >= lv.height() as i32 { return Hit { page: 0, texture: 0, height: 0, wx: 0.0, wy: 0.0 }; }
                 let (tx, ty) = (xtile as usize, yinttile as usize);
                 lv.spotvis[tx][ty] = true;
                 let tile = lv.tilemap[tx][ty];
                 if tile != 0 {
-                    if tile & 0xc0 == 0xc0 {
+                    if tile & PUSHWALL == PUSHWALL {
                         let ysl = yintercept.wrapping_add(((ystep as i64 * lv.pwall.pos as i64) >> 6) as i32);
                         if (ysl >> TILESHIFT) == yinttile {
                             let offset = lv.pwall.pos << 10;
                             let mut texture = (ysl >> 4) & 0xfc0;
                             let xi = if xtilestep == -1 { texture = 0xfc0 - texture; (xtile << TILESHIFT) + TILEGLOBAL - offset } else { (xtile << TILESHIFT) + offset };
                             let h = self.calc_height(viewx, viewy, vsin, vcos, xi, ysl);
-                            return Hit { page: ((tile & 63) as usize - 1) * 2 + 1, texture: texture as usize / 64, height: h, wx: xtile as f32 + if xtilestep > 0 { -0.3 } else { 1.3 }, wy: yintercept as f32 / TILEGLOBAL as f32 };
+                            return Hit { page: ((tile & TILENUM) as usize - 1) * 2 + 1, texture: texture as usize / 64, height: h, wx: xtile as f32 + if xtilestep > 0 { -0.3 } else { 1.3 }, wy: yintercept as f32 / TILEGLOBAL as f32 };
                         }
-                    } else if tile & 0x80 != 0 {
+                    } else if tile & DOOR != 0 {
                         // door: crossing at tile centre line
-                        let d = &lv.doors[(tile & 0x7f) as usize];
+                        let d = &lv.doors[(tile & TILENUM) as usize];
                         if d.vertical {
                             let ymid = yintercept.wrapping_add(ystep / 2);
                             if (ymid >> TILESHIFT) == yinttile && (ymid & 0xffff) >= d.position {
@@ -203,9 +347,9 @@ impl Renderer {
                         if xtilestep == -1 { texture = 0xfc0 - texture; }
                         let xi = if xtilestep == -1 { (xtile + 1) << TILESHIFT } else { xtile << TILESHIFT };
                         let h = self.calc_height(viewx, viewy, vsin, vcos, xi, yintercept);
-                        let page = if tile & 0x40 != 0 {
+                        let page = if tile & DOORSIDE != 0 {
                             let nx = (xtile - xtilestep) as usize;
-                            if lv.tilemap[nx][ty] & 0x80 != 0 { doorwall + 3 } else { ((tile & !0x40) as usize - 1) * 2 + 1 }
+                            if lv.tilemap[nx][ty] & DOOR != 0 { doorwall + 3 } else { ((tile & !DOORSIDE) as usize - 1) * 2 + 1 }
                         } else { (tile as usize - 1) * 2 + 1 };
                         return Hit { page, texture: texture as usize / 64, height: h, wx: xtile as f32 + if xtilestep > 0 { -0.3 } else { 1.3 }, wy: yintercept as f32 / TILEGLOBAL as f32 };
                     }
@@ -213,22 +357,22 @@ impl Renderer {
                 xtile += xtilestep;
                 yintercept = yintercept.wrapping_add(ystep);
             } else {
-                if ytile < 0 || ytile >= 64 || xinttile < 0 || xinttile >= 64 { return Hit { page: 0, texture: 0, height: 0, wx: 0.0, wy: 0.0 }; }
+                if ytile < 0 || ytile >= lv.height() as i32 || xinttile < 0 || xinttile >= lv.width() as i32 { return Hit { page: 0, texture: 0, height: 0, wx: 0.0, wy: 0.0 }; }
                 let (tx, ty) = (xinttile as usize, ytile as usize);
                 lv.spotvis[tx][ty] = true;
                 let tile = lv.tilemap[tx][ty];
                 if tile != 0 {
-                    if tile & 0xc0 == 0xc0 {
+                    if tile & PUSHWALL == PUSHWALL {
                         let xsl = xintercept.wrapping_add(((xstep as i64 * lv.pwall.pos as i64) >> 6) as i32);
                         if (xsl >> TILESHIFT) == xinttile {
                             let offset = lv.pwall.pos << 10;
                             let mut texture = (xsl >> 4) & 0xfc0;
                             let yi = if ytilestep == -1 { (ytile << TILESHIFT) + TILEGLOBAL - offset } else { texture = 0xfc0 - texture; (ytile << TILESHIFT) + offset };
                             let h = self.calc_height(viewx, viewy, vsin, vcos, xsl, yi);
-                            return Hit { page: ((tile & 63) as usize - 1) * 2, texture: texture as usize / 64, height: h, wx: xintercept as f32 / TILEGLOBAL as f32, wy: ytile as f32 + if ytilestep > 0 { -0.3 } else { 1.3 } };
+                            return Hit { page: ((tile & TILENUM) as usize - 1) * 2, texture: texture as usize / 64, height: h, wx: xintercept as f32 / TILEGLOBAL as f32, wy: ytile as f32 + if ytilestep > 0 { -0.3 } else { 1.3 } };
                         }
-                    } else if tile & 0x80 != 0 {
-                        let d = &lv.doors[(tile & 0x7f) as usize];
+                    } else if tile & DOOR != 0 {
+                        let d = &lv.doors[(tile & TILENUM) as usize];
                         if !d.vertical {
                             let xmid = xintercept.wrapping_add(xstep / 2);
                             if (xmid >> TILESHIFT) == xinttile && (xmid & 0xffff) >= d.position {
@@ -242,9 +386,9 @@ impl Renderer {
                         let mut texture = ((xintercept >> 4) & 0xfc0) as i32;
                         let yi = if ytilestep == -1 { (ytile + 1) << TILESHIFT } else { texture = 0xfc0 - texture; ytile << TILESHIFT };
                         let h = self.calc_height(viewx, viewy, vsin, vcos, xintercept, yi);
-                        let page = if tile & 0x40 != 0 {
+                        let page = if tile & DOORSIDE != 0 {
                             let ny = (ytile - ytilestep) as usize;
-                            if lv.tilemap[tx][ny] & 0x80 != 0 { doorwall + 2 } else { (tile & !0x40) as usize * 2 - 2 }
+                            if lv.tilemap[tx][ny] & DOOR != 0 { doorwall + 2 } else { (tile & !DOORSIDE) as usize * 2 - 2 }
                         } else { (tile as usize - 1) * 2 };
                         return Hit { page, texture: texture as usize / 64, height: h, wx: xintercept as f32 / TILEGLOBAL as f32, wy: ytile as f32 + if ytilestep > 0 { -0.3 } else { 1.3 } };
                     }
@@ -255,26 +399,25 @@ impl Renderer {
         }
     }
 
-    fn draw_wall_column(&mut self, vs: &Vswap, x: usize, hit: &Hit, level: usize) {
-        if hit.height <= 0 { return; }
+    /// What column of the view a wall hit covers, and with which texels.
+    fn wall_column<'a>(&self, vs: &'a Vswap, hit: &Hit, level: usize) -> Column<'a> {
+        let none = Column::default();
+        if hit.height <= 0 { return none; }
         // wall heights are quantized to 8 units in the original; keep that only at the original scale
         let h = if self.tables.vscale > 1.01 { hit.height } else { hit.height & !7 };
         let ph = ((h >> 2) as i32).min(self.vh as i32 * 8); // pixel height
-        if ph <= 0 { return; }
+        if ph <= 0 { return none; }
         let page = vs.wall(hit.page);
-        if page.is_empty() { return; }
-        let col = &page[hit.texture.min(63) * 64..hit.texture.min(63) * 64 + 64];
+        if page.is_empty() { return none; }
         let top = self.vh as i32 / 2 - ph / 2;
-        let y0 = top.max(0);
-        let y1 = (top + ph).min(self.vh as i32);
-        let vw = self.vw;
-        // 16.16 stepping through the 64-texel column
-        let step = (64i64 << 16) / ph as i64;
-        let mut pos = (y0 - top) as i64 * step;
-        let lut = &self.lut[level * 256..level * 256 + 256];
-        for y in y0..y1 {
-            self.screen[y as usize * vw + x] = lut[col[((pos >> 16) as usize).min(63)] as usize];
-            pos += step;
+        Column {
+            texels: &page[hit.texture.min(63) * 64..hit.texture.min(63) * 64 + 64],
+            y0: top.max(0),
+            y1: (top + ph).min(self.vh as i32),
+            top,
+            // 16.16 stepping through the 64-texel column
+            step: (64i64 << 16) / ph as i64,
+            lut: level * 256,
         }
     }
 
@@ -301,6 +444,7 @@ impl Renderer {
         }
         // active objects
         let tm = &lv.tilemap;
+        let (mw, mh) = (lv.width() as i32, lv.height() as i32);
         let sv = &lv.spotvis;
         let mut visible_flags = Vec::new();
         for (k, a) in lv.actors.iter().enumerate() {
@@ -310,7 +454,7 @@ impl Renderer {
             let (tx, ty) = (a.tilex as i32, a.tiley as i32);
             let seen = |dx: i32, dy: i32, own: bool| -> bool {
                 let (x, y) = (tx + dx, ty + dy);
-                if x < 0 || y < 0 || x >= 64 || y >= 64 { return false; }
+                if x < 0 || y < 0 || x >= mw || y >= mh { return false; }
                 sv[x as usize][y as usize] && (own || tm[x as usize][y as usize] == 0)
             };
             let vis_here = seen(0, 0, true)

@@ -51,7 +51,7 @@ pub fn draw_status(screen: &mut [u8], g: &mut Gfx, lv: &Level) {
     number(screen, g, 27, 16, 2, s.ammo);
     number(screen, g, 14, 16, 1, s.lives);
     number(screen, g, 6, 16, 6, s.score);
-    number(screen, g, 2, 16, 2, (lv.mapnum % 10) as i32 + 1);
+    number(screen, g, 2, 16, 2, (lv.floor % 10) as i32 + 1);
     let nokey = g.chunk_id("NOKEYPIC");
     let gold = if s.keys & 1 != 0 { g.chunk_id("GOLDKEYPIC") } else { nokey };
     let silver = if s.keys & 2 != 0 { g.chunk_id("SILVERKEYPIC") } else { nokey };

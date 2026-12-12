@@ -1,0 +1,6 @@
+# Episode 1 as one level: all ten maps in one world, joined on foot instead of by elevator.
+title = "Episode 1 Revisited"
+description = "The whole first episode as one level: walk from floor to floor outdoors, through caves and along halls."
+
+episode1 = true
+textured_floors = true

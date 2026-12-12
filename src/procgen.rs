@@ -302,7 +302,7 @@ fn fallback(floor: usize) -> MapData {
     p0[ix(30, 25)] = 21;
     p1[ix(22, 25)] = 20;
     if floor == 8 { p1[ix(28, 25)] = 99; }
-    MapData { name: format!("Infinite {} (plain)", floor + 1), width: N, height: N, planes: [p0, p1, vec![0; N * N]] }
+    MapData { name: format!("Infinite {} (plain)", floor + 1), width: N, height: N, planes: [p0, p1, vec![0; N * N]], zones: Vec::new(), floors: Vec::new() }
 }
 
 fn build(rng: &mut Rng, seed: u64, floor: usize, recovery: bool) -> Option<MapData> {
@@ -842,7 +842,7 @@ fn build(rng: &mut Rng, seed: u64, floor: usize, recovery: bool) -> Option<MapDa
     }
     let name = if recovery { format!("Infinite {} (recovery)", floor+1) } else { format!("Infinite {}", floor + 1) };
     let (p0, p1) = (g.p0, g.p1);
-    Some(MapData { name, width: N, height: N, planes: [p0, p1, vec![0; N * N]] })
+    Some(MapData { name, width: N, height: N, planes: [p0, p1, vec![0; N * N]], zones: Vec::new(), floors: Vec::new() })
 }
 
 impl Gen<'_> {

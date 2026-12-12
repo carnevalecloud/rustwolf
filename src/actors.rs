@@ -100,7 +100,7 @@ impl Level {
     fn spawn_new_obj(&mut self, tx: usize, ty: usize, state: usize) -> usize {
         let tics = STATES[state].tics;
         let ticcount = if tics != 0 { self.rnd() % tics } else { 0 };
-        let area = self.map.planes[0][ty * MAPSIZE + tx] as i32 - AREATILE as i32;
+        let area = self.map.planes[0][self.idx(tx, ty)] as i32 - AREATILE as i32;
         let i = self.actors.len();
         self.actors.push(Actor {
             class: Class::Other, state: state as i32, ticcount,
@@ -131,11 +131,12 @@ impl Level {
         let i = self.spawn_new_obj(tx, ty, state);
         self.actors[i].speed = SPDPATROL;
         self.stats.kill_total += 1;
-        let idx = ty * MAPSIZE + tx;
+        let idx = self.idx(tx, ty);
         if self.map.planes[0][idx] == AMBUSHTILE {
             self.tilemap[tx][ty] = 0;
             let mut tile = 0;
-            for off in [1isize, -(MAPSIZE as isize), MAPSIZE as isize, -1] {
+            let w = self.width() as isize;
+            for off in [1, -w, w, -1] {
                 let v = self.map.planes[0][(idx as isize + off) as usize];
                 if v >= AREATILE { tile = v; }
             }
@@ -346,7 +347,7 @@ impl Level {
             self.actors[i].distance = -doornum - 1;
             return true;
         }
-        let area = self.map.planes[0][nty as usize * MAPSIZE + ntx as usize] as i32 - AREATILE as i32;
+        let area = self.map.planes[0][self.idx(ntx as usize, nty as usize)] as i32 - AREATILE as i32;
         let a = &mut self.actors[i];
         a.tilex = ntx;
         a.tiley = nty;
@@ -536,7 +537,7 @@ impl Level {
 
     fn select_path_dir(&mut self, i: usize) {
         let a = &self.actors[i];
-        let spot = self.map.planes[1][a.tiley as usize * MAPSIZE + a.tilex as usize] as i32 - 90; // ICONARROWS
+        let spot = self.map.planes[1][self.idx(a.tilex as usize, a.tiley as usize)] as i32 - 90; // ICONARROWS
         if (0..8).contains(&spot) { self.actors[i].dir = spot as u8; }
         self.actors[i].distance = TILEGLOBAL;
         if !self.try_walk(i) { self.actors[i].dir = NODIR; }
@@ -563,7 +564,7 @@ impl Level {
 
     fn death_scream(&mut self, i: usize) {
         let (ax, ay, class) = (self.actors[i].x, self.actors[i].y, self.actors[i].class);
-        if self.mapnum % 10 == 9 && self.rnd() == 0 {
+        if self.floor % 10 == 9 && self.rnd() == 0 {
             if matches!(class, Class::Mutant | Class::Guard | Class::Officer | Class::Ss | Class::Dog) {
                 self.snd_at(snd::DEATHSCREAM6SND, ax, ay);
                 return;
@@ -701,12 +702,12 @@ impl Level {
             loop {
                 let y = yfrac >> 8;
                 yfrac += ystep;
-                if !(0..64).contains(&x) || !(0..64).contains(&y) { return false; }
+                if !(0..self.width() as i64).contains(&x) || !(0..self.height() as i64).contains(&y) { return false; }
                 let value = self.tilemap[x as usize][y as usize];
                 x += xstep;
                 if value != 0 {
-                    if value < 128 || value & 0xc0 == 0xc0 { return false; }
-                    let door = (value & 0x7f) as usize;
+                    if value & DOOR == 0 || value & PUSHWALL == PUSHWALL { return false; }
+                    let door = (value & TILENUM) as usize;
                     let intercept = ((yfrac - ystep / 2) & 0xffff) as i32;
                     if intercept > self.doors[door].position { return false; }
                 }
@@ -725,12 +726,12 @@ impl Level {
             loop {
                 let x = xfrac >> 8;
                 xfrac += xstep;
-                if !(0..64).contains(&x) || !(0..64).contains(&y) { return false; }
+                if !(0..self.width() as i64).contains(&x) || !(0..self.height() as i64).contains(&y) { return false; }
                 let value = self.tilemap[x as usize][y as usize];
                 y += ystep;
                 if value != 0 {
-                    if value < 128 || value & 0xc0 == 0xc0 { return false; }
-                    let door = (value & 0x7f) as usize;
+                    if value & DOOR == 0 || value & PUSHWALL == PUSHWALL { return false; }
+                    let door = (value & TILENUM) as usize;
                     let intercept = ((xfrac - xstep / 2) & 0xffff) as i32;
                     if intercept > self.doors[door].position { return false; }
                 }
@@ -812,17 +813,17 @@ impl Level {
     // ------------------------------------------------------------------- areas
 
     pub fn area_by_player(&self, area: i32) -> bool {
-        area >= 0 && (area as usize) < NUMAREAS && self.areabyplayer[area as usize]
+        area >= 0 && (area as usize) < self.areabyplayer.len() && self.areabyplayer[area as usize]
     }
 
     pub fn connect_areas(&mut self) {
-        self.areabyplayer = [false; NUMAREAS];
+        self.areabyplayer.fill(false);
         let pa = self.player.area;
-        if pa < 0 || pa as usize >= NUMAREAS { return; }
+        if pa < 0 || pa as usize >= self.areabyplayer.len() { return; }
         self.areabyplayer[pa as usize] = true;
         let mut stack = vec![pa as usize];
         while let Some(a) = stack.pop() {
-            for j in 0..NUMAREAS {
+            for j in 0..self.areabyplayer.len() {
                 if self.areaconnect[a][j] > 0 && !self.areabyplayer[j] {
                     self.areabyplayer[j] = true;
                     stack.push(j);
@@ -1020,7 +1021,7 @@ mod tests {
         for y in 10..20 { for x in 10..20 { p0[y*64+x]=108; } }
         p1[14*64+12]=20;
         p1[14*64+16]=108;
-        let map=MapData {name:"aim test".into(),width:64,height:64,planes:[p0,p1,vec![0;64*64]]};
+        let map=MapData {name:"aim test".into(),width:64,height:64,planes:[p0,p1,vec![0;64*64]],zones:Vec::new(),floors:Vec::new()};
         let mut lv=Level::new(map,0).unwrap();
         lv.stats.weapon=1;
         lv.player.angle=10;
@@ -1047,7 +1048,7 @@ mod tests {
         let maps = Maps::load(dir, "WL1").unwrap();
         let mut lv = Level::new(maps.load_map(0).unwrap(), 0).unwrap();
         lv.actors.clear();
-        lv.actorat = lv.actorat.map(|c| c.map(|b| if let Blocker::Actor(_) = b { Blocker::None } else { b }));
+        for x in 0..lv.width() { for b in lv.actorat[x].iter_mut() { if let Blocker::Actor(_) = b { *b = Blocker::None; } } }
         // find a free floor tile 3 tiles east of the player in the same row
         let (px, py) = (lv.player.tilex as usize, lv.player.tiley as usize);
         let spot = (1..8).map(|d| (px + d, py)).find(|&(x, y)| lv.actorat[x][y] == Blocker::None && lv.tilemap[x][y] == 0).unwrap_or((px, py + 3));
